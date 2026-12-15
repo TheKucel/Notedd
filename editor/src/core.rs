@@ -5,6 +5,10 @@
 //! block means "the image is selected"; Backspace/Delete beside an image first
 //! move onto it, and the next press removes it. Text never glues onto an image.
 
+#[path = "pairs.rs"]
+mod pairs;
+pub use pairs::PairAction;
+
 use crate::markdown;
 use crate::model::*;
 use notedd_core::md;
@@ -25,6 +29,7 @@ pub struct Core {
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     last: Option<EditKind>,
+    pending_pairs: Vec<(Pos, char)>,
 }
 
 const UNDO_LIMIT: usize = 500;
@@ -42,7 +47,7 @@ impl Core {
         let mut doc = doc;
         doc.fix();
         let end = doc.end();
-        Core { doc, anchor: end, head: end, typing: None, undo: Vec::new(), redo: Vec::new(), last: None }
+        Core { doc, anchor: end, head: end, typing: None, undo: Vec::new(), redo: Vec::new(), last: None, pending_pairs: Vec::new() }
     }
     pub fn from_markdown(src: &str) -> Core { Core::new(markdown::parse(src)) }
     pub fn markdown(&self) -> String { markdown::write(&self.doc) }
@@ -77,7 +82,7 @@ impl Core {
         self.head = self.doc.end();
         self.moved();
     }
-    fn moved(&mut self) { self.typing = None; self.last = None; }
+    fn moved(&mut self) { self.pending_pairs.clear(); self.typing = None; self.last = None; }
 
     pub fn prev_pos(&self, p: Pos) -> Pos {
         if !self.image(p.block) && p.off > 0 {
@@ -126,6 +131,7 @@ impl Core {
     }
     /// Call before a change. Consecutive typing (or deleting) shares one step.
     pub fn checkpoint(&mut self, kind: EditKind) {
+        if kind == EditKind::Other { self.pending_pairs.clear(); }
         let join = kind != EditKind::Other && self.last == Some(kind) && self.collapsed();
         if !join { self.push_undo(); }
         self.last = Some(kind);
@@ -215,6 +221,7 @@ impl Core {
     }
 
     pub fn backspace(&mut self) {
+        if self.collapsed() && self.remove_empty_pair() { return; }
         if !self.collapsed() { self.checkpoint(EditKind::Other); self.remove_selection(); return; }
         let p = self.head;
         let i = p.block;
@@ -228,6 +235,7 @@ impl Core {
         if p.off > 0 {
             self.checkpoint(EditKind::Delete);
             let from = prev_boundary(&self.doc.blocks[i].text(), p.off);
+            self.pending_pairs.retain(|(open, _)| open.block == i && open.off < from);
             self.doc.blocks[i].replace(from, p.off, Vec::new());
             self.anchor = Pos::new(i, from); self.head = self.anchor; self.typing = None;
             return;
@@ -280,6 +288,7 @@ impl Core {
     }
 
     pub fn delete_forward(&mut self) {
+        self.pending_pairs.clear();
         if !self.collapsed() { self.checkpoint(EditKind::Other); self.remove_selection(); return; }
         let p = self.head;
         let i = p.block;
@@ -333,11 +342,10 @@ impl Core {
     /// Tab / Shift+Tab: move the selected list items one level deeper or shallower, with the
     /// items nested under them. Returns false (and changes nothing) when there is nothing to move.
     pub fn change_indent(&mut self, deeper: bool) -> bool {
-        let (s, e) = self.sel();
         let lv = levels(&self.doc.blocks);
         let list = |i: usize| self.doc.blocks[i].kind.is_list();
         let mut moving = std::collections::BTreeSet::new();
-        for i in s.block..=e.block {
+        for i in self.lines() {
             if !list(i) || (!deeper && lv[i] == 0) { continue; }
             moving.insert(i);
             let mut j = i + 1;
@@ -446,7 +454,7 @@ impl Core {
                     let d = prefix.bytes().take_while(u8::is_ascii_digit).count();
                     let hashes = prefix.bytes().take_while(|&c| c == b'#').count();
                     if (1..4).contains(&d) && (&prefix[d..] == ". " || &prefix[d..] == ") ") { Some(Kind::Number) }
-                    else if (1..=6).contains(&hashes) && &prefix[hashes..] == " " { Some(Kind::Heading(hashes.min(3) as u8)) }
+                    else if (1..=6).contains(&hashes) && &prefix[hashes..] == " " { Some(Kind::Heading(hashes as u8)) }
                     else { None }
                 }
             }
@@ -582,19 +590,31 @@ impl Core {
                 return;
             }
         }
+        // Enter at the end of a parent creates a sibling after its entire subtree.
+        let mut insert_at = i + 1;
+        if kind.is_list() && p.off == len {
+            let level = self.doc.blocks[i].indent;
+            while self.doc.blocks.get(insert_at).is_some_and(|b| b.kind.is_list() && b.indent > level) {
+                insert_at += 1;
+            }
+        }
         let b = &mut self.doc.blocks[i];
         let tail = b.slice(p.off, len);
         b.replace(p.off, len, Vec::new());
         let next_kind = match kind {
             Kind::Bullet => Kind::Bullet,
             Kind::Number => Kind::Number,
+            Kind::Todo(done) if p.off == 0 => {
+                b.kind = Kind::Todo(false);
+                Kind::Todo(done)
+            }
             Kind::Todo(_) => Kind::Todo(false),
             Kind::Quote => Kind::Quote,
             _ => Kind::Para,
         };
         let indent = if next_kind.is_list() { b.indent } else { 0 };
-        self.doc.blocks.insert(i + 1, Block { kind: next_kind, runs: tail, indent });
-        self.anchor = Pos::new(i + 1, 0);
+        self.doc.blocks.insert(insert_at, Block { kind: next_kind, runs: tail, indent });
+        self.anchor = Pos::new(insert_at, 0);
         self.head = self.anchor;
     }
 

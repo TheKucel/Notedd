@@ -9,11 +9,13 @@ use std::sync::OnceLock;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton as TrayButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Cmd { Show, Toggle, NewNote, OpenFolder, Quit }
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cmd { Open(std::path::PathBuf), Show, Toggle, NewNote, OpenFolder, Quit }
 
 static TX: OnceLock<async_channel::Sender<Cmd>> = OnceLock::new();
 static ICO: &[u8] = include_bytes!("../../assets/notedd.ico");
+
+pub fn set_sender(tx: async_channel::Sender<Cmd>) { let _ = TX.set(tx); }
 
 fn send(c: Cmd) { if let Some(tx) = TX.get() { let _ = tx.try_send(c); } }
 
@@ -26,15 +28,22 @@ pub fn open_folder(path: &std::path::Path) {
 
 /// true when this is the first instance; a second one wakes the first and gets false
 #[cfg(windows)]
-pub fn single_instance() -> bool {
+pub fn single_instance(paths: &[std::path::PathBuf]) -> bool {
     use windows::core::w;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
     use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE};
     unsafe {
         // the handle stays open for the life of the process
         if CreateMutexW(None, true, w!("Local\\NoteddInstance")).is_err() { return true; }
+        let running = GetLastError() == ERROR_ALREADY_EXISTS;
         let ev = CreateEventW(None, false, false, w!("Local\\NoteddShow"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if running {
+            if !paths.is_empty() {
+                if let (Some(dir), Ok(bytes)) = (request_dir(), serde_json::to_vec(paths)) {
+                    let path = dir.join(format!("{}-{}.json", std::process::id(), notedd_core::store::now_ft()));
+                    let _ = notedd_core::store::replace_file(&path, &bytes);
+                }
+            }
             if let Ok(ev) = ev { let _ = SetEvent(ev); }
             return false;
         }
@@ -44,6 +53,18 @@ pub fn single_instance() -> bool {
         std::thread::spawn(move || loop {
             if WaitForSingleObject(HANDLE(raw as *mut _), INFINITE).0 != 0 { break; }
             send(Cmd::Show);
+            if let Some(dir) = request_dir() {
+                for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    if !path.extension().is_some_and(|e| e == "json") { continue; }
+                    let Ok(bytes) = std::fs::read(&path) else { continue };
+                    if let Ok(paths) = serde_json::from_slice::<Vec<std::path::PathBuf>>(&bytes) {
+                        if std::fs::remove_file(path).is_ok() {
+                            for path in paths { send(Cmd::Open(path)); }
+                        }
+                    }
+                }
+            }
         });
         // the installer sets this to replace or remove the exe
         if let Ok(quit) = CreateEventW(None, false, false, w!("Local\\NoteddQuit")) {
@@ -56,18 +77,43 @@ pub fn single_instance() -> bool {
     }
 }
 
+#[cfg(windows)]
+fn request_dir() -> Option<std::path::PathBuf> {
+    let dir = dirs::data_local_dir()?.join("Notedd").join("open-requests");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 /// true when this is the first instance; a second one wakes the first and gets false
 #[cfg(unix)]
-pub fn single_instance() -> bool {
+pub fn single_instance(paths: &[std::path::PathBuf]) -> bool {
     use std::os::unix::net::{UnixListener, UnixStream};
     let user = std::env::var("USER").unwrap_or_default();
     let path = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join(format!("notedd-{user}.sock"));
     // somebody answers: the app runs already, and the knock brings it up
-    if UnixStream::connect(&path).is_ok() { return false; }
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(mut stream) = UnixStream::connect(&path) {
+        for file in paths {
+            let _ = stream.write_all(file.as_os_str().as_bytes());
+            let _ = stream.write_all(&[0]);
+        }
+        return false;
+    }
     // nobody does: a socket file still there was left by a crash
     let _ = std::fs::remove_file(&path);
     if let Ok(l) = UnixListener::bind(&path) {
-        std::thread::spawn(move || for c in l.incoming() { if c.is_ok() { send(Cmd::Show); } });
+        std::thread::spawn(move || for stream in l.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+            let mut bytes = Vec::new();
+            if stream.take(1024 * 1024).read_to_end(&mut bytes).is_err() { continue; }
+            if bytes.is_empty() { send(Cmd::Show); }
+            for item in bytes.split_inclusive(|b| *b == 0) {
+                if let Some(raw) = item.strip_suffix(&[0]) {
+                    send(Cmd::Open(std::ffi::OsStr::from_bytes(raw).into()));
+                }
+            }
+        });
     }
     true
 }
@@ -175,8 +221,7 @@ pub fn set_hotkeys(keys: [(u32, u32); 2]) {
 
 /// Puts up the tray icon and the global shortcuts; their commands arrive on `tx`.
 /// Call on the main thread once the app runs: Windows and the Mac deliver both through its event loop.
-pub fn start(keys: [(u32, u32); 2], tx: async_channel::Sender<Cmd>) {
-    let _ = TX.set(tx);
+pub fn start(keys: [(u32, u32); 2]) {
     TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
         if let TrayIconEvent::Click { button: TrayButton::Left, button_state: MouseButtonState::Up, .. } = e { send(Cmd::Show); }
     }));
@@ -228,10 +273,9 @@ pub fn key_to_vk(key: &str) -> Option<u32> {
     }
 }
 
-// GPUI represents Shift+punctuation on macOS as the resulting character, without
-// the Shift modifier. Store the underlying key and Shift for the settings UI and
-// global hotkey registration, then reverse the mapping for local GPUI bindings.
-#[cfg(target_os = "macos")]
+// GPUI represents shifted symbols on macOS and Windows as the resulting
+// character. Store the underlying key and Shift for settings and global hotkeys.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const SHIFTED_KEYS: &[(u32, &str)] = &[
     (0xDE, "\""), (0xBA, ":"), (0xBC, "<"), (0xBE, ">"),
     (0xBD, "_"), (0xBB, "+"), (0xBF, "?"), (0xC0, "~"),
@@ -241,7 +285,7 @@ const SHIFTED_KEYS: &[(u32, &str)] = &[
 ];
 
 pub fn shortcut_key(key: &str, mods: u32) -> Option<(u32, u32)> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(&(vk, _)) = SHIFTED_KEYS.iter().find(|(_, shifted)| *shifted == key) {
         return Some((mods | 4, vk));
     }
@@ -253,7 +297,7 @@ pub fn binding(mods: u32, vk: u32) -> Option<String> {
     let mut key = vk_to_key(vk)?;
     #[allow(unused_mut)]
     let mut mods = mods;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if mods & 4 != 0 {
         if let Some((_, shifted)) = SHIFTED_KEYS.iter().find(|(code, _)| *code == vk) {
             key = (*shifted).to_string();
@@ -300,15 +344,20 @@ pub fn cmd_label(rest: &str) -> String {
     join(parts)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod tests {
     use super::*;
 
     #[test]
     fn shifted_quote_round_trips_for_local_and_global_shortcuts() {
-        let (mods, vk) = shortcut_key("\"", 8).unwrap();
-        assert_eq!((mods, vk), (12, 0xDE));
-        assert_eq!(binding(mods, vk).as_deref(), Some("super-\""));
+        let (modifier, expected_binding) = if cfg!(target_os = "windows") {
+            (2, "ctrl-\"")
+        } else {
+            (8, "super-\"")
+        };
+        let (mods, vk) = shortcut_key("\"", modifier).unwrap();
+        assert_eq!((mods, vk), (modifier | 4, 0xDE));
+        assert_eq!(binding(mods, vk).as_deref(), Some(expected_binding));
         assert!(hotkey(mods, vk).is_some());
     }
 }

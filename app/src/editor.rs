@@ -1,22 +1,30 @@
 //! The editor view: keyboard, mouse, IME and painting on top of `notedd_editor::Core`.
 
+#[path = "format_bar.rs"]
+mod format_bar;
 use crate::layout::{self, Layout, ShapeCache, Theme};
 use crate::theme::AppTheme;
 use crate::pictures::Pictures;
+use crate::sessions::{Session, Sessions};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use notedd_editor::model::{Block, Doc, Kind, Pos, BOLD, CODE, HIGHLIGHT, ITALIC, STRIKE};
-use notedd_editor::Core;
+use notedd_editor::{Core, LineEdit};
+use notedd_editor::core::PairAction;
+
+const LINE_CLIPBOARD: &str = "notedd.line.v1";
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use crate::scroll::{Glide, reveal_offset};
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     editor,
     [
-        Backspace, Delete, Enter, CtrlEnter, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown,
+        MoveLineUp, MoveLineDown, DuplicateUp, DuplicateDown, DeleteLines,
+        Backspace, Delete, Enter, ShiftEnter, CtrlEnter, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown,
         WordLeft, WordRight, SelectWordLeft, SelectWordRight, Home, End, SelectHome, SelectEnd, DocStart, DocEnd,
         SelectDocStart, SelectDocEnd, SelectAll, Copy, Cut, Paste, Undo, Redo, Bold, Italic, Strike, Highlight, Code,
         DeleteWordBack, DeleteWordForward, DeleteLineBack, Cancel, PageUp, PageDown, SelectPageUp, SelectPageDown, Indent, Outdent,
@@ -29,7 +37,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("delete", Delete, c),
         KeyBinding::new("enter", Enter, c),
-        KeyBinding::new("shift-enter", Enter, c),
+        KeyBinding::new("shift-enter", ShiftEnter, c),
         KeyBinding::new("secondary-enter", CtrlEnter, c),
         KeyBinding::new("left", Left, c),
         KeyBinding::new("right", Right, c),
@@ -51,6 +59,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-end", DocEnd, c),
         KeyBinding::new("ctrl-shift-home", SelectDocStart, c),
         KeyBinding::new("ctrl-shift-end", SelectDocEnd, c),
+        KeyBinding::new("alt-up", MoveLineUp, c),
+        KeyBinding::new("alt-down", MoveLineDown, c),
+        KeyBinding::new("alt-shift-up", DuplicateUp, c),
+        KeyBinding::new("alt-shift-down", DuplicateDown, c),
+        KeyBinding::new("secondary-d", DuplicateDown, c),
+        KeyBinding::new("secondary-shift-k", DeleteLines, c),
         KeyBinding::new("secondary-a", SelectAll, c),
         KeyBinding::new("secondary-c", Copy, c),
         KeyBinding::new("ctrl-insert", Copy, c),
@@ -148,18 +162,47 @@ fn raw_url_at(text: &str, off: usize) -> Option<String> {
     ["http://", "https://", "www.", "mailto:"].iter().any(|p| lower.starts_with(p)).then(|| url.to_string())
 }
 
+#[derive(Clone, Copy)]
+struct FindOrigin {
+    anchor: Pos,
+    head: Pos,
+    scroll: Point<Pixels>,
+    downstream: bool,
+}
+
+fn logical_line(text: &str, off: usize) -> Range<usize> {
+    let start = text[..off].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[off..].find('\n').map_or(text.len(), |n| off + n);
+    start..end
+}
+
+// Home alternates between the first non-space and the actual left edge.
+// Wrapped continuations already have a visual edge of their own.
+fn home_offset(text: &str, start: usize, head: usize) -> usize {
+    if start > 0 && !text[..start].ends_with('\n') { return start; }
+    let line = &text[logical_line(text, start)];
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    if indent == line.len() || head == start + indent { start } else { start + indent }
+}
+
 pub struct Editor {
     core: Core,
+    pub sessions: Sessions,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    glide: Option<Glide>,
+    check_pulse: Option<(usize, Instant)>,
     cache: ShapeCache,
     pics: Pictures,
+    folds: crate::folds::Folds,
     layout: Rc<Layout>,
     /// Origin of the document in window coordinates (captured while painting).
     origin: Point<Pixels>,
     goal_x: Option<f32>,
+    downstream: bool,
     marked: Option<(usize, Range<usize>)>,
     selecting: bool,
+    show_format: bool,
     /// double/triple click held: the word or line first picked, and the click count; a drag grows by that unit
     sel_unit: Option<(Pos, Pos, usize)>,
     /// dragging a picture's corner: block, pointer x, width and height at the start, changed yet
@@ -178,12 +221,13 @@ pub struct Editor {
     /// the width the shell gives this editor, so a resize does not wait for last frame's bounds
     pub avail: Option<f32>,
     pub find: String,
+    find_origin: Option<FindOrigin>,
     pub placeholder: SharedString,
     pub autofocus: bool,
 }
 
 #[derive(Clone, Debug)]
-pub enum EditorEvent { Changed, Submit, Cancel, Nav(i32), UndoEmpty }
+pub enum EditorEvent { OpenMarkdown(PathBuf), Changed, Submit { backwards: bool }, Cancel, Nav(i32), UndoEmpty }
 impl EventEmitter<EditorEvent> for Editor {}
 
 impl Focusable for Editor {
@@ -192,10 +236,12 @@ impl Focusable for Editor {
 
 pub(crate) struct PaintData {
     layout: Rc<Layout>,
+    pulse: Option<(usize, f32)>,
     th: Theme,
     sel: (Pos, Pos),
     collapsed: bool,
     head: Pos,
+    downstream: bool,
     caret: bool,
     /// the editor has the keyboard (the caret may be in its off phase)
     focused: bool,
@@ -215,16 +261,20 @@ pub(crate) struct PaintData {
 impl Editor {
     pub fn new(single: bool, app: AppTheme, cx: &mut Context<Self>) -> Editor {
         Editor {
+            sessions: Sessions::default(),
             core: if single { Core::new(Doc { blocks: vec![Block::para("")] }) } else { Core::from_markdown("") },
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            glide: None, check_pulse: None,
             cache: ShapeCache::default(),
             pics: Pictures::new(PathBuf::new()),
+            folds: Default::default(),
             layout: Rc::new(Layout::default()),
             origin: Point::default(),
             goal_x: None,
+            downstream: false,
             marked: None,
-            selecting: false, sel_unit: None, img_drag: None, hover_img: None,
+            show_format: false, selecting: false, sel_unit: None, img_drag: None, hover_img: None,
             reveal: false,
             caret_visible: true,
             blink: None,
@@ -236,18 +286,58 @@ impl Editor {
             pad_top: 0.,
             avail: None,
             find: String::new(),
+            find_origin: None,
             placeholder: SharedString::default(),
             autofocus: false,
         }
     }
 
+    pub fn open_note(&mut self, path: PathBuf, src: &str, raw: bool) {
+        let dir = path.parent().map(PathBuf::from).unwrap_or_default();
+        let leaving = Session {
+            folds: std::mem::take(&mut self.folds),
+            core: std::mem::replace(&mut self.core, Core::from_markdown("")),
+            scroll: self.scroll.offset(),
+            downstream: self.downstream,
+        };
+        self.glide = None;
+        self.check_pulse = None;
+        self.show_format = false;
+        self.raw = raw;
+        self.find.clear();
+        self.find_origin = None;
+        self.selecting = false;
+        self.sel_unit = None;
+        self.img_drag = None;
+        self.hover_img = None;
+        self.marked = None;
+        self.goal_x = None;
+        self.reveal = false;
+        self.layout = Rc::new(Layout::default());
+        if let Some(saved) = self.sessions.switch(path, src, raw, leaving) {
+            self.core = saved.core;
+            self.folds = saved.folds;
+            // Typing after a note switch starts a separate undo step.
+            self.core.set_selection(self.core.anchor, self.core.head);
+            self.downstream = saved.downstream;
+            self.scroll.set_offset(saved.scroll);
+            self.pics = Pictures::new(dir);
+        } else {
+            self.set_markdown(src, dir);
+        }
+    }
+
     pub fn set_markdown(&mut self, src: &str, dir: PathBuf) {
+        self.glide = None;
+        self.check_pulse = None;
+        self.show_format = false;
+        self.folds = Default::default();
         self.core = if self.single { Core::new(Doc { blocks: vec![Block::para(src)] }) }
             else if self.raw { Core::new(Doc { blocks: src.replace("\r\n", "\n").split('\n').map(Block::para).collect() }) }
             else { Core::from_markdown(src) };
         self.pics = Pictures::new(dir);
         self.marked = None;
-        self.goal_x = None;
+        self.goal_x = None; self.downstream = false;
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
     pub fn markdown(&self) -> String {
@@ -259,31 +349,17 @@ impl Editor {
     /// Text typed or pasted in Markdown mode: no shortcuts, newlines split lines.
     fn type_raw(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        for (k, seg) in text.split('\n').enumerate() {
-            if k > 0 { self.core.enter(); }
-            self.core.insert_raw(seg);
+        if text.contains('\n') {
+            self.core.insert_blocks(text.split('\n').map(Block::para).collect());
+        } else {
+            self.core.insert_raw(&text);
         }
-    }
-
-    /// Ctrl+B and friends in Markdown mode: the selection gets wrapped in the markup.
-    fn wrap_raw(&mut self, d: &str) {
-        let (s, e) = self.core.sel();
-        if s.block != e.block { return; }
-        let t = self.core.doc.blocks[s.block].text();
-        let inner = &t[s.off..e.off];
-        let undo = inner.len() >= 2 * d.len() && inner.starts_with(d) && inner.ends_with(d);
-        let new = if undo { inner[d.len()..inner.len() - d.len()].to_string() } else { format!("{d}{inner}{d}") };
-        self.core.insert_raw(&new);
-        let b = s.block;
-        if s == e { self.core.set_selection(Pos::new(b, s.off + d.len()), Pos::new(b, s.off + d.len())); }
-        else { self.core.set_selection(Pos::new(b, s.off), Pos::new(b, s.off + new.len())); }
     }
 
     fn mark(&mut self, bit: u8, window: &mut Window, cx: &mut Context<Self>) {
         if self.single { return; }
         if self.raw {
-            let d = match bit { BOLD => "**", ITALIC => "*", STRIKE => "~~", HIGHLIGHT => "==", _ => "`" };
-            self.wrap_raw(d);
+            if !self.core.format_source(bit) { return; }
         } else { self.core.toggle_mark(bit); }
         self.changed(window, cx);
     }
@@ -326,7 +402,52 @@ impl Editor {
     pub fn go_to_end(&mut self, window: &mut Window, cx: &mut Context<Self>) { let e = self.core.doc.end(); self.core.set_selection(e, e); self.moved(window, cx); }
     pub fn is_focused(&self, window: &Window) -> bool { self.focus.is_focused(window) }
     pub fn request_focus(&mut self, cx: &mut Context<Self>) { self.autofocus = true; cx.notify(); }
-    pub fn goto_start(&mut self) { self.core.set_selection(Pos::new(0, 0), Pos::new(0, 0)); }
+    fn handle_enter(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single {
+            cx.emit(EditorEvent::Submit { backwards });
+            return;
+        }
+        self.marked = None;
+        self.core.enter();
+        self.changed(window, cx);
+    }
+
+    pub fn begin_find(&mut self) -> Option<String> {
+        self.glide = None;
+        self.find_origin = Some(FindOrigin {
+            anchor: self.core.anchor, head: self.core.head,
+            scroll: self.scroll.offset(), downstream: self.downstream,
+        });
+        let (a, b) = self.core.sel();
+        if a == b || a.block != b.block { return None; }
+        let text = self.head_text();
+        let selected = &text[a.off..b.off];
+        (!selected.contains('\n') && !selected.trim().is_empty()).then(|| selected.to_string())
+    }
+
+    pub fn set_find(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = query;
+        if self.find_origin.is_none() { self.begin_find(); }
+        let origin = self.find_origin.unwrap();
+        let start = origin.anchor.min(origin.head);
+        let hits = self.matches();
+        let hit = hits.iter().find(|&&(b, a, _)| Pos::new(b, a) >= start).or(hits.first());
+        if let Some(&(b, a, z)) = hit {
+            self.core.set_selection(Pos::new(b, a), Pos::new(b, z));
+            self.moved(window, cx);
+        } else {
+            self.core.set_selection(origin.anchor, origin.head);
+            self.downstream = origin.downstream;
+            self.reveal = false;
+            self.scroll.set_offset(origin.scroll);
+            cx.notify();
+        }
+    }
+
+    pub fn end_find(&mut self) {
+        self.find.clear();
+        self.find_origin = None;
+    }
     pub fn core(&self) -> &Core { &self.core }
     pub fn word_count(&self) -> usize { self.core.doc.blocks.iter().map(|b| b.text().split_whitespace().count()).sum() }
     pub fn do_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.marked = None; self.core.undo(); self.changed(window, cx); }
@@ -384,13 +505,19 @@ impl Editor {
 
     /// The document changed: repaint, keep the caret visible, save soon.
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.goal_x = None;
+        self.find_origin = None;
+        self.check_pulse = None;
+        self.folds.invalidate();
         self.moved(window, cx);
         cx.emit(EditorEvent::Changed);
     }
 
     /// Only the selection changed.
     fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goal_x = None;
+        self.downstream = false;
+        self.glide = None;
+        self.show_format = false;
         self.reveal = true;
         self.restart_blink(window, cx);
         cx.notify();
@@ -398,7 +525,7 @@ impl Editor {
 
     fn head_text(&self) -> String { self.core.doc.blocks[self.core.head.block].text() }
 
-    fn caret_xy(&self) -> (f32, f32, f32) { self.layout.point_of(self.core.head) }
+    fn caret_xy(&self) -> (f32, f32, f32) { self.layout.caret_point(self.core.head, self.downstream) }
 
     /// The layout of the last frame still matches the document (events can arrive between a change and the next frame).
     fn fresh(&self) -> bool { self.layout.blocks.len() == self.core.doc.blocks.len() }
@@ -408,9 +535,44 @@ impl Editor {
     // ---- movement ---------------------------------------------------------------
 
     fn set_head(&mut self, p: Pos, extend: bool, keep_goal: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !keep_goal { self.goal_x = None; }
+        let p = if !extend && self.folds.hidden_at(p.block) {
+            let back = p.block < self.core.head.block;
+            let mut i = p.block;
+            while i > 0 && self.folds.hidden_at(i) { i -= 1; }
+            let next = (p.block+1..self.core.doc.blocks.len()).find(|&j| !self.folds.hidden_at(j));
+            if let Some(j) = next.filter(|_| !back) { Pos::new(j,0) }
+            else { Pos::new(i, self.core.doc.blocks[i].len()) }
+        } else { p };
+        let goal = (self.goal_x, self.downstream);
         self.core.move_to(p, extend);
         self.moved(window, cx);
+        if keep_goal { (self.goal_x, self.downstream) = goal; }
+    }
+
+    fn toggle_fold(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() || !self.fresh() || self.folds.marker(i).is_none() { return; }
+        window.focus(&self.focus);
+        self.folds.toggle(i);
+        let (a,z) = self.core.sel();
+        if self.folds.hidden_at(a.block) || self.folds.hidden_at(z.block) || (a.block <= i && z.block > i) {
+            let p = Pos::new(i, self.core.doc.blocks[i].len());
+            self.core.set_selection(p,p);
+            self.moved(window,cx);
+        }
+        self.reveal = false;
+        self.glide = None;
+        cx.notify();
+    }
+
+    // At a fold boundary the first destructive keystroke exposes the target.
+    fn expose_neighbor(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
+        if !self.core.collapsed() { return false; }
+        let head = self.core.head;
+        let p = if back { self.core.prev_pos(head) } else { self.core.next_pos(head) };
+        if !self.folds.hidden_at(p.block) { return false; }
+        self.folds.reveal((p,p));
+        cx.notify();
+        true
     }
 
     fn horizontal(&mut self, back: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -435,15 +597,12 @@ impl Editor {
         if self.single { cx.propagate(); return; }
         self.marked = None;
         if self.raw {
-            if deeper { self.type_raw("    "); self.changed(window, cx); return; }
-            let h = self.core.head;
-            let spaces = self.core.doc.blocks[h.block].text().bytes().take_while(|&c| c == b' ').count().min(4);
-            if spaces == 0 { return; }
-            self.core.set_selection(Pos::new(h.block, 0), Pos::new(h.block, spaces));
-            self.core.delete_selection();
-            let caret = Pos::new(h.block, h.off.saturating_sub(spaces));
-            self.core.set_selection(caret, caret);
-            self.changed(window, cx);
+            if deeper && self.core.collapsed() {
+                self.type_raw("    ");
+                self.changed(window, cx);
+            } else {
+                self.edit_lines(if deeper { LineEdit::Indent } else { LineEdit::Outdent }, window, cx);
+            }
         } else if self.core.change_indent(deeper) {
             self.changed(window, cx);
         } else {
@@ -462,26 +621,49 @@ impl Editor {
         let head = self.core.head;
         let (x, y, lh) = self.caret_xy();
         let gx = *self.goal_x.get_or_insert(x);
-        let step = (f32::from(self.scroll.bounds().size.height) - lh * 2.).max(lh);
-        let ty = match (page, up) { (true, true) => y - step, (true, false) => y + step, (false, true) => y - lh * 0.5, (false, false) => y + lh * 1.5 };
-        let mut p = self.layout.pos_at(gx, ty);
-        if up && ty < 0. { p = Pos::new(0, 0); }
-        if !up && p == head && ty > y { p = self.core.doc.end(); }
+        let target = if page {
+            let step = (f32::from(self.scroll.bounds().size.height) - lh * 2.).max(lh);
+            Some(y + if up { -step } else { step })
+        } else {
+            self.layout.adjacent_row(head.block, y, up)
+        };
+        self.downstream = false;
+        let p = match target {
+            Some(ty) if ty >= 0. => {
+                let p = self.layout.pos_at(gx, ty);
+                let (_, top, height) = self.layout.point_of(p);
+                self.downstream = ty >= top + height;
+                p
+            }
+            _ if up => Pos::new(0, 0),
+            _ => self.core.doc.end(),
+        };
         self.set_head(p, extend, true, window, cx);
     }
 
-    fn line_edge(&mut self, end: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn line_edge(&mut self, end: bool, extend: bool, smart: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.fresh() { return; }
         let (_, y, lh) = self.caret_xy();
         let p = self.layout.pos_at(if end { 1e6 } else { -1e6 }, y + lh * 0.5);
-        let p = if p.block != self.core.head.block { self.core.head } else { p };
+        if p.block != self.core.head.block { return; }
+        let p = if smart && !end && !self.single {
+            let text = self.head_text();
+            if !text.is_char_boundary(p.off) { return; }
+            Pos::new(p.block, home_offset(&text, p.off, self.core.head.off))
+        } else { p };
         self.set_head(p, extend, false, window, cx);
+        self.downstream = !end && self.layout.point_of(p).1 < y - 0.5;
     }
 
-    /// the word under `p`, or the whole block for a line (`clicks` >= 3)
+    /// Select by word or logical line, including inside fenced code.
     fn unit_range(&self, p: Pos, clicks: usize) -> Option<(Pos, Pos)> {
         let b = &self.core.doc.blocks[p.block];
-        if clicks >= 3 { return Some((Pos::new(p.block, 0), Pos::new(p.block, b.len()))); }
+        if clicks >= 3 {
+            let text = b.text();
+            if !text.is_char_boundary(p.off) { return None; }
+            let line = logical_line(&text, p.off);
+            return Some((Pos::new(p.block, line.start), Pos::new(p.block, line.end)));
+        }
         if b.kind.is_image() { return None; }
         let text = b.text();
         let (mut a, mut z) = (0, text.len());
@@ -499,10 +681,25 @@ impl Editor {
         self.moved(window, cx);
     }
 
+    // Leave precise deltas to the platform, including its inertia.
+    pub fn wheel(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        if !self.scroll.bounds().contains(&ev.position) { return; }
+        if self.show_format { self.show_format = false; cx.notify(); }
+        let ScrollDelta::Lines(lines) = ev.delta else { self.glide = None; return; };
+        cx.stop_propagation();
+        if lines.y.abs() <= lines.x.abs() { return; }
+        let current = f32::from(self.scroll.offset().y);
+        let limit = f32::from(self.scroll.max_offset().height);
+        self.glide = Some(Glide::wheel(current, self.glide.as_ref(), lines.y * 23. * self.scale, limit, Instant::now()));
+        self.reveal = false;
+        cx.notify();
+    }
+
     // ---- mouse ------------------------------------------------------------------
 
     fn on_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        self.glide = None;
         if !self.fresh() { return; }
         let (x, y) = self.to_doc(ev.position);
         let p = self.layout.pos_at(x, y);
@@ -515,14 +712,20 @@ impl Editor {
             }
         }
         // Ctrl+click opens a link or a picture
-        if ev.modifiers.control && ev.click_count == 1 && !self.single {
+        if (ev.modifiers.control || (cfg!(target_os = "macos") && ev.modifiers.platform)) && ev.click_count == 1 && !self.single {
             if let Some(url) = self.link_at(p) { cx.open_url(&url); return; }
         }
         let b = &self.layout.blocks[p.block];
         if let Kind::Todo(_) = self.core.doc.blocks[p.block].kind {
-            if x >= b.x - 26. && x < b.x - 4. && y >= b.y && y < b.y + b.m.lh {
+            if x >= b.x - 26. * self.scale && x < b.x - 4. * self.scale && y >= b.y && y < b.y + b.m.lh {
+                // Clicking a task must not reveal the old caret elsewhere in the note.
+                self.selecting = false;
                 self.core.toggle_todo(p.block);
-                self.changed(window, cx);
+                self.check_pulse = Some((p.block, Instant::now()));
+                self.find_origin = None;
+                self.reveal = false;
+                cx.emit(EditorEvent::Changed);
+                cx.notify();
                 return;
             }
         }
@@ -532,10 +735,14 @@ impl Editor {
             1 => {
                 self.selecting = true;
                 if ev.modifiers.shift { self.set_head(p, true, false, window, cx); }
-                else { self.core.set_selection(p, p); self.goal_x = None; self.moved(window, cx); }
+                else { self.core.set_selection(p, p); self.moved(window, cx); }
+                let (_, top, height) = self.layout.point_of(p);
+                self.downstream = y >= top + height;
             }
             n => self.select_unit_at(p, n.min(3), window, cx),
         }
+        // Do not shift the text under the pointer between clicks of a double-click.
+        self.reveal = false;
     }
 
     fn on_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -568,15 +775,28 @@ impl Editor {
             }
             return;
         }
-        if p != self.core.head { self.set_head(p, true, false, window, cx); }
+        let (_, top, height) = self.layout.point_of(p);
+        let downstream = y >= top + height;
+        if p != self.core.head || self.downstream != downstream {
+            self.set_head(p, true, false, window, cx);
+            self.downstream = downstream;
+        }
     }
 
-    fn on_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) { self.selecting = false; self.sel_unit = None; self.img_drag = None; }
+    fn on_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting && !self.single && !self.core.collapsed() {
+            self.show_format = true;
+            cx.notify();
+        }
+        self.selecting = false;
+        self.sel_unit = None;
+        self.img_drag = None;
+    }
 
     // ---- clipboard --------------------------------------------------------------
 
     fn selection_text(&self) -> String {
-        if self.raw {
+        if self.raw || self.single {
             // the source as it stands: no escaping
             let (s, e) = self.core.sel();
             return (s.block..=e.block).map(|i| {
@@ -586,32 +806,51 @@ impl Editor {
                 t[a.min(z)..z].to_string()
             }).collect::<Vec<_>>().join("\n");
         }
-        let h = self.core.head;
-        if self.core.collapsed() {
-            if let Kind::Image(p) = &self.core.doc.blocks[h.block].kind { { let (path, w) = notedd_editor::model::image_parts(p); return match w { Some(w) => format!("![]({path} \"notedd-width={}\")", w.round() as i32), None => format!("![]({path})") }; } }
-            return String::new();
-        }
         self.core.selection_markdown()
     }
 
+    fn edit_lines(&mut self, command: LineEdit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single || self.marked.is_some() { cx.propagate(); return; }
+        if self.core.edit_lines(command) { self.changed(window, cx); }
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let t = self.selection_text();
-        if !t.is_empty() { cx.write_to_clipboard(ClipboardItem::new_string(t)); }
+        if self.core.collapsed() {
+            if !self.single {
+                cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(
+                    self.core.clipboard_line(self.raw), LINE_CLIPBOARD.into(),
+                ));
+            }
+        } else {
+            let text = self.selection_text();
+            if !text.is_empty() { cx.write_to_clipboard(ClipboardItem::new_string(text)); }
+        }
     }
+
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        let t = self.selection_text();
-        if t.is_empty() { return; }
-        cx.write_to_clipboard(ClipboardItem::new_string(t));
-        if self.core.collapsed() { self.core.backspace(); } else { self.core.delete_selection(); }
-        self.changed(window, cx);
+        if self.marked.is_some() { return; }
+        self.copy(&Copy, window, cx);
+        if self.core.collapsed() {
+            if !self.single { self.edit_lines(LineEdit::Delete, window, cx); }
+        } else if self.core.delete_selection() {
+            self.changed(window, cx);
+        }
     }
+
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { debug_log("paste: clipboard unreadable"); return };
         debug_log(&format!("paste: {} entries", item.entries().len()));
         self.marked = None;
         if self.single {
-            if let Some(t) = item.text() { self.core.insert_raw(&t.replace(['\r', '\n'], " ")); self.changed(window, cx); }
+            if let Some(t) = item.text() { self.core.insert_blocks(vec![Block::para(&t.replace("\r\n", " ").replace(['\r', '\n'], " "))]); self.changed(window, cx); }
             return;
+        }
+        if self.core.collapsed() && item.metadata().map(String::as_str) == Some(LINE_CLIPBOARD) {
+            if let Some(text) = item.text() {
+                self.core.paste_line(&text.replace("\r\n", "\n"), self.raw);
+                self.changed(window, cx);
+                return;
+            }
         }
         // Copied files and screenshots become pictures of the note.
         let mut links: Vec<String> = Vec::new();
@@ -634,7 +873,9 @@ impl Editor {
         }
         if self.raw {
             let t = if !links.is_empty() { links.iter().map(|l| format!("![]({l})")).collect::<Vec<_>>().join("\n") } else if let Some(t) = text { t } else { return };
-            self.type_raw(&t);
+            // A paste is one undo step, separate from the preceding typing.
+            let text = t.replace("\r\n", "\n").replace('\r', "\n");
+            self.core.insert_blocks(text.split('\n').map(Block::para).collect());
         } else if !links.is_empty() {
             for l in &links { self.core.insert_image(l); }
         } else if let Some(t) = text {
@@ -645,6 +886,10 @@ impl Editor {
 
     fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         if self.single { return; }
+        if let Some(path) = paths.paths().iter().find(|p| notedd_core::store::is_markdown(p)) {
+            cx.emit(EditorEvent::OpenMarkdown(path.clone()));
+            return;
+        }
         let mut any = false;
         for p in paths.paths() {
             let Some(l) = self.pics.import_file(p) else { continue };
@@ -664,6 +909,7 @@ impl Editor {
         // Backgrounds, selection, markers.
         for (i, b) in d.layout.blocks.iter().enumerate() {
             if b.y > d.vis_bottom { break; }
+            if b.h == 0. { continue; }
             let kind = &d.kinds[i];
             let full = |x: f32, w: f32| Bounds::new(at(x, b.y), size(px(w), px(b.h)));
             let pic_w = b.img.as_ref().map_or(d.width, |p| p.1);
@@ -731,8 +977,9 @@ impl Editor {
                     let _ = line.paint(at(mx, my), px(b.m.lh), window, cx);
                 }
                 (None, Kind::Todo(done)) => {
-                    let sz = 15. * d.scale;
-                    let (x0, y0) = (f32::from(o.x) + mx, f32::from(o.y) + my + (b.m.lh - sz) / 2.);
+                    let bump = d.pulse.filter(|(id, _)| *id == i).map_or(0., |(_, v)| v);
+                    let sz = (15. + bump) * d.scale;
+                    let (x0, y0) = (f32::from(o.x) + mx - bump * d.scale / 2., f32::from(o.y) + my + (b.m.lh - sz) / 2.);
                     let k = d.scale;
                     if *done {
                         fill_r(window, Bounds::new(point(px(x0), px(y0)), size(px(sz), px(sz))), 4. * k, th.dark);
@@ -763,6 +1010,7 @@ impl Editor {
         // Text.
         for b in d.layout.blocks.iter() {
             if b.y > d.vis_bottom { break; }
+            if b.h == 0. { continue; }
             for l in &b.lines {
                 let origin = at(b.x, b.y + b.top + l.y);
                 let lh = px(b.m.lh);
@@ -798,7 +1046,7 @@ impl Editor {
         }
         // Caret, painted in the same pass as the text.
         if d.caret && d.collapsed && !d.kinds[d.head.block].is_image() {
-            let (x, y, lh) = d.layout.point_of(d.head);
+            let (x, y, lh) = d.layout.caret_point(d.head, d.downstream);
             window.paint_quad(fill(Bounds::new(at(x, y + 3.), size(px(1.5), px(lh - 6.))), th.ink));
         }
     }
@@ -816,21 +1064,36 @@ impl Render for Editor {
         let bw = f32::from(self.scroll.bounds().size.width);
         let avail = self.avail.unwrap_or(if bw > 0. { bw } else { f32::from(window.viewport_size().width) });
         let width = (avail - 2. * self.pad).max(120.);
-        self.layout = Rc::new(self.cache.layout(&self.core.doc, width, &th, salt, self.scale, self.single, &mut self.pics, window));
+        if !self.single {
+            self.folds.rebuild(&self.core.doc.blocks, self.raw);
+            self.folds.reveal(self.core.sel());
+        }
+        self.layout = Rc::new(self.cache.layout(&self.core.doc, &self.folds.hidden, width, &th, salt, self.scale, self.single, &mut self.pics, window));
         // Keep the caret in view after an edit or a caret move.
         if self.reveal {
             self.reveal = false;
             let vb = self.scroll.bounds();
             let vh = f32::from(vb.size.height);
             if vh > 0. {
-                let (_, y, lh) = self.layout.point_of(self.core.head);
+                let (_, y, lh) = self.layout.caret_point(self.core.head, self.downstream);
                 let off = f32::from(self.scroll.offset().y);
-                let (top, bottom) = (-off, -off + vh);
-                let m = 40.;
-                let new = if y - m < top { Some(-(y - m).max(0.)) } else if y + lh + m > bottom { Some(-(y + lh + m - vh)) } else { None };
-                if let Some(n) = new { self.scroll.set_offset(point(px(0.), px(n.min(0.)))); }
+                let new = reveal_offset(off, vh, y + self.pad_top, lh);
+                if new != off { self.scroll.set_offset(point(px(0.), px(new))); }
             }
         }
+        if let Some(glide) = &mut self.glide {
+            let (off, done) = glide.frame(f32::from(self.scroll.offset().y),
+                f32::from(self.scroll.max_offset().height), Instant::now());
+            self.scroll.set_offset(point(px(0.), px(off)));
+            if done { self.glide = None; } else { window.request_animation_frame(); }
+        }
+        let pulse = self.check_pulse.and_then(|(i, start)| {
+            let t = start.elapsed().as_secs_f32() / 0.16;
+            if t >= 1. { return None; }
+            window.request_animation_frame();
+            Some((i, 2. * (t * std::f32::consts::PI).sin()))
+        });
+        if pulse.is_none() { self.check_pulse = None; }
         let markers = list_markers(&self.core.doc.blocks);
         let finds = self.matches();
         let cur = {
@@ -840,10 +1103,12 @@ impl Render for Editor {
         };
         let data = PaintData {
             layout: self.layout.clone(),
+            pulse,
             th,
             sel: self.core.sel(),
             collapsed: self.core.collapsed(),
             head: self.core.head,
+            downstream: self.downstream,
             caret: self.focus.is_focused(window) && self.caret_visible,
             focused: self.focus.is_focused(window),
             markers,
@@ -866,39 +1131,65 @@ impl Render for Editor {
         let single = self.single;
         let height = (if single { self.layout.blocks[0].h } else { self.layout.height }) + pad_top;
         let pics: Vec<(f32, f32, f32)> = self.layout.blocks.iter().filter_map(|b| b.img.as_ref().map(|(_, w, h)| (b.y, *w, *h))).collect();
+        let tasks: Vec<_> = self.layout.blocks.iter().zip(&data.kinds)
+            .filter(|(b, kind)| b.h > 0. && matches!(kind, Kind::Todo(_)))
+            .map(|(b, _)| (b.x - 26. * self.scale, b.y, 22. * self.scale, b.m.lh)).collect();
+        let mut arrows = Vec::new();
+        for (i,b) in self.layout.blocks.iter().enumerate() {
+            let Some(closed) = self.folds.marker(i) else { continue };
+            let y = pad_top + b.y + b.top + b.m.lh / 2.;
+            let color = if closed { th.accent } else { th.dim };
+            arrows.push(div().id(("fold",i)).absolute().left(px(-28.)).top(px(y-11.))
+                .size(px(22.)).rounded(px(6.)).cursor_pointer()
+                .hover(move |d| d.bg(th.selection))
+                .on_mouse_down(MouseButton::Left,cx.listener(move |e,_,w,cx| {
+                    cx.stop_propagation();
+                    e.toggle_fold(i,w,cx);
+                }))
+                .child(canvas(|_,_,_| (), move |bounds,_,w,_| {
+                    let path = if closed { "M6 3L11 8L6 13" } else { "M3 6L8 11L13 6" };
+                    crate::folder::glyph(w, path, f32::from(bounds.origin.x)+11., f32::from(bounds.origin.y)+11., 15., 1.6, color, false);
+                }).size_full()));
+        }
         let sizing_pic = self.img_drag.is_some();
-        let l = |f: fn(&mut Self, &mut Window, &mut Context<Self>)| move |this: &mut Self, _: &dyn Action, w: &mut Window, cx: &mut Context<Self>| f(this, w, cx);
-        let _ = l;
+        let format_bar = self.format_bar(window, cx);
         div()
             .id("editor")
             .size_full()
             .key_context("Editor")
             .track_focus(&self.focus)
-                        .on_action(cx.listener(|e, _: &Backspace, w, cx| { e.marked = None; e.core.backspace(); e.changed(w, cx); }))
-            .on_action(cx.listener(|e, _: &Delete, w, cx| { e.core.delete_forward(); e.changed(w, cx); }))
-            .on_action(cx.listener(|e, _: &DeleteWordBack, w, cx| { e.core.delete_word_back(); e.changed(w, cx); }))
-            .on_action(cx.listener(|e, _: &DeleteWordForward, w, cx| { e.marked = None; e.core.delete_word_forward(); e.changed(w, cx); }))
+            .on_action(cx.listener(|e, _: &Backspace, w, cx| { if e.expose_neighbor(true, cx) { return; } e.marked = None; e.core.backspace(); e.changed(w, cx); }))
+            .on_action(cx.listener(|e, _: &Delete, w, cx| { if e.expose_neighbor(false, cx) { return; } e.core.delete_forward(); e.changed(w, cx); }))
+            .on_action(cx.listener(|e, _: &DeleteWordBack, w, cx| { if e.expose_neighbor(true, cx) { return; } e.core.delete_word_back(); e.changed(w, cx); }))
+            .on_action(cx.listener(|e, _: &DeleteWordForward, w, cx| { if e.expose_neighbor(false, cx) { return; } e.marked = None; e.core.delete_word_forward(); e.changed(w, cx); }))
             .on_action(cx.listener(|e, _: &Indent, w, cx| e.tab(true, w, cx)))
             .on_action(cx.listener(|e, _: &Outdent, w, cx| e.tab(false, w, cx)))
             .on_action(cx.listener(|e, _: &PageUp, w, cx| e.page(true, false, w, cx)))
             .on_action(cx.listener(|e, _: &PageDown, w, cx| e.page(false, false, w, cx)))
             .on_action(cx.listener(|e, _: &SelectPageUp, w, cx| e.page(true, true, w, cx)))
             .on_action(cx.listener(|e, _: &SelectPageDown, w, cx| e.page(false, true, w, cx)))
-            .on_action(cx.listener(|e, _: &DeleteLineBack, w, cx| {
+            .on_action(cx.listener(|e, _: &DeleteLineBack, w, cx| { if e.expose_neighbor(true, cx) { return; }
                 if e.core.collapsed() {
                     if !e.fresh() { return; }
-                    e.line_edge(false, true, w, cx);
+                    e.line_edge(false, true, false, w, cx);
                 }
                 e.marked = None;
                 if !e.core.delete_selection() { e.core.backspace(); }
                 e.changed(w, cx);
             }))
-            .on_action(cx.listener(|e, _: &Enter, w, cx| { if e.single { cx.emit(EditorEvent::Submit); return; } e.marked = None; e.core.enter(); e.changed(w, cx); }))
-            .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(EditorEvent::Cancel)))
+            .on_action(cx.listener(|e, _: &Enter, w, cx| e.handle_enter(false, w, cx)))
+            .on_action(cx.listener(|e, _: &ShiftEnter, w, cx| e.handle_enter(true, w, cx)))
+            .on_action(cx.listener(|e, _: &Cancel, _, cx| {
+                if e.show_format { e.show_format = false; cx.notify(); }
+                else { cx.emit(EditorEvent::Cancel); }
+            }))
             .on_action(cx.listener(|e, _: &CtrlEnter, w, cx| {
-                if e.single { cx.emit(EditorEvent::Submit); return; }
+                if e.single { cx.emit(EditorEvent::Submit { backwards: false }); return; }
                 if e.raw { e.toggle_task_raw(); } else { e.core.ctrl_enter(); }
                 e.changed(w, cx);
+                if matches!(e.core.doc.blocks[e.core.head.block].kind, Kind::Todo(_)) {
+                    e.check_pulse = Some((e.core.head.block, Instant::now()));
+                }
             }))
             .on_action(cx.listener(|e, _: &Left, w, cx| e.horizontal(true, false, w, cx)))
             .on_action(cx.listener(|e, _: &Right, w, cx| e.horizontal(false, false, w, cx)))
@@ -912,20 +1203,25 @@ impl Render for Editor {
             .on_action(cx.listener(|e, _: &WordRight, w, cx| e.word(false, false, w, cx)))
             .on_action(cx.listener(|e, _: &SelectWordLeft, w, cx| e.word(true, true, w, cx)))
             .on_action(cx.listener(|e, _: &SelectWordRight, w, cx| e.word(false, true, w, cx)))
-            .on_action(cx.listener(|e, _: &Home, w, cx| e.line_edge(false, false, w, cx)))
-            .on_action(cx.listener(|e, _: &End, w, cx| e.line_edge(true, false, w, cx)))
-            .on_action(cx.listener(|e, _: &SelectHome, w, cx| e.line_edge(false, true, w, cx)))
-            .on_action(cx.listener(|e, _: &SelectEnd, w, cx| e.line_edge(true, true, w, cx)))
+            .on_action(cx.listener(|e, _: &Home, w, cx| e.line_edge(false, false, true, w, cx)))
+            .on_action(cx.listener(|e, _: &End, w, cx| e.line_edge(true, false, true, w, cx)))
+            .on_action(cx.listener(|e, _: &SelectHome, w, cx| e.line_edge(false, true, true, w, cx)))
+            .on_action(cx.listener(|e, _: &SelectEnd, w, cx| e.line_edge(true, true, true, w, cx)))
             .on_action(cx.listener(|e, _: &DocStart, w, cx| e.set_head(Pos::new(0, 0), false, false, w, cx)))
             .on_action(cx.listener(|e, _: &DocEnd, w, cx| { let p = e.core.doc.end(); e.set_head(p, false, false, w, cx) }))
             .on_action(cx.listener(|e, _: &SelectDocStart, w, cx| e.set_head(Pos::new(0, 0), true, false, w, cx)))
             .on_action(cx.listener(|e, _: &SelectDocEnd, w, cx| { let p = e.core.doc.end(); e.set_head(p, true, false, w, cx) }))
             .on_action(cx.listener(|e, _: &SelectAll, w, cx| { e.core.select_all(); e.moved(w, cx); }))
+            .on_action(cx.listener(|e, _: &MoveLineUp, w, cx| e.edit_lines(LineEdit::MoveUp, w, cx)))
+            .on_action(cx.listener(|e, _: &MoveLineDown, w, cx| e.edit_lines(LineEdit::MoveDown, w, cx)))
+            .on_action(cx.listener(|e, _: &DuplicateUp, w, cx| e.edit_lines(LineEdit::CopyUp, w, cx)))
+            .on_action(cx.listener(|e, _: &DuplicateDown, w, cx| e.edit_lines(LineEdit::CopyDown, w, cx)))
+            .on_action(cx.listener(|e, _: &DeleteLines, w, cx| e.edit_lines(LineEdit::Delete, w, cx)))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(|e, _: &Undo, w, cx| { e.marked = None; if e.core.undo() { e.changed(w, cx); } else { cx.emit(EditorEvent::UndoEmpty); } }))
-            .on_action(cx.listener(|e, _: &Redo, w, cx| { e.marked = None; e.core.redo(); e.changed(w, cx); }))
+            .on_action(cx.listener(|e, _: &Redo, w, cx| { e.marked = None; if e.core.redo() { e.changed(w, cx); } }))
             .on_action(cx.listener(|e, _: &Bold, w, cx| e.mark(BOLD, w, cx)))
             .on_action(cx.listener(|e, _: &Italic, w, cx| e.mark(ITALIC, w, cx)))
             .on_action(cx.listener(|e, _: &Strike, w, cx| e.mark(STRIKE, w, cx)))
@@ -944,18 +1240,24 @@ impl Render for Editor {
                     .track_scroll(&self.scroll)
                     .cursor_text()
                     .child(
-                        div().w(px(width)).mx_auto().pt(px(pad_top)).h(px(height)).child(
+                        div().relative().w(px(width)).mx_auto().pt(px(pad_top)).h(px(height)).child(
                             canvas(
                                 move |bounds, window, _| {
                                     // pictures: an arrow over the picture, the sizing cursor over its corner grip
                                     let o = bounds.origin;
-                                    pics.iter().map(|&(y, w, h)| {
+                                    let checks = tasks.iter().filter_map(|&(x,y,w,h)| {
+                                        let rect = Bounds::new(point(o.x + px(x), o.y + px(y)), size(px(w), px(h)));
+                                        rect.intersects(&window.content_mask().bounds).then(|| window.insert_hitbox(rect, HitboxBehavior::Normal))
+                                    }).collect::<Vec<_>>();
+                                    let hits = pics.iter().map(|&(y, w, h)| {
                                         let pic = window.insert_hitbox(Bounds::new(point(o.x, o.y + px(y)), size(px(w), px(h))), HitboxBehavior::Normal);
                                         let grip = window.insert_hitbox(Bounds::new(point(o.x + px(w - 24.), o.y + px(y + h - 24.)), size(px(24.), px(24.))), HitboxBehavior::Normal);
                                         (pic, grip)
-                                    }).collect::<Vec<_>>()
+                                    }).collect::<Vec<_>>();
+                                    (hits, checks)
                                 },
-                                move |bounds, hits, window, cx| {
+                                move |bounds, (hits, checks), window, cx| {
+                                    for check in &checks { window.set_cursor_style(CursorStyle::PointingHand, check); }
                                     window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                                     entity.update(cx, |e, _| e.origin = bounds.origin);
                                     for (pic, grip) in &hits {
@@ -967,9 +1269,10 @@ impl Render for Editor {
                                 },
                             )
                             .size_full(),
-                        ),
+                        ).children(arrows),
                     ),
             )
+            .children(format_bar)
     }
 }
 
@@ -1001,6 +1304,7 @@ impl EntityInputHandler for Editor {
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let head = self.core.head.block;
+        let direct = self.marked.is_none() && range.is_none() && !self.single;
         if let Some((b, r)) = self.marked.take() {
             self.core.set_selection(Pos::new(b, r.start), Pos::new(b, r.end));
         } else if let Some(r16) = range {
@@ -1009,6 +1313,16 @@ impl EntityInputHandler for Editor {
                 let r = from16(&t, r16.start)..from16(&t, r16.end);
                 let (s, e) = self.core.sel();
                 if s.block != head || e.block != head || (s.off..e.off) != r { self.core.set_selection(Pos::new(head, r.start), Pos::new(head, r.end)); }
+            }
+        }
+        if direct {
+            let mut chars = text.chars();
+            if let (Some(key), None) = (chars.next(), chars.next()) {
+                match self.core.type_pair(key) {
+                    PairAction::Inserted => return self.changed(window, cx),
+                    PairAction::SteppedOver => return self.moved(window, cx),
+                    PairAction::Literal => {}
+                }
             }
         }
         if self.single { self.core.insert_raw(&text.replace(['\r', '\n'], " ")); }
@@ -1045,7 +1359,7 @@ impl EntityInputHandler for Editor {
         if !self.fresh() { return None; }
         let t = self.head_text();
         let p = Pos::new(self.core.head.block, from16(&t, range.start));
-        let (x, y, lh) = self.layout.point_of(p);
+        let (x, y, lh) = self.layout.caret_point(p, self.downstream && p == self.core.head);
         Some(Bounds::new(element_bounds.origin + point(px(x), px(y)), size(px(2.), px(lh))))
     }
 
@@ -1081,7 +1395,7 @@ impl Preview {
         if self.key != h.finish() { self.key = h.finish(); self.doc = Core::from_markdown(src).doc; }
         if self.dir != dir { self.dir = dir.to_path_buf(); self.pics = Pictures::new(dir.to_path_buf()); }
         let th = Theme::from_app(app);
-        let layout = Rc::new(self.cache.layout(&self.doc, width, &th, app.salt(), scale, false, &mut self.pics, window));
+        let layout = Rc::new(self.cache.layout(&self.doc, &[], width, &th, app.salt(), scale, false, &mut self.pics, window));
         let markers = list_markers(&self.doc.blocks);
         let mut finds = Vec::new();
         if !query.is_empty() {
@@ -1095,7 +1409,7 @@ impl Preview {
             }
         }
         let data = PaintData {
-            layout, th, sel: (Pos::new(0, 0), Pos::new(0, 0)), collapsed: true, head: Pos::new(0, 0), caret: false, focused: false, markers,
+            layout, pulse: None, th, sel: (Pos::new(0, 0), Pos::new(0, 0)), collapsed: true, head: Pos::new(0, 0), downstream: false, caret: false, focused: false, markers,
             kinds: self.doc.blocks.iter().map(|b| b.kind.clone()).collect(), width, scale, finds, hover_img: None, cur: None, placeholder: None,
             // what the clip leaves (with room for a leaning folder)
             vis_bottom: f32::from(clip.origin.y + clip.size.height - at.y) + 40.,
@@ -1150,4 +1464,26 @@ fn ring_r(window: &mut Window, b: Bounds<Pixels>, r: f32, w: f32, color: Hsla) {
     let h = px(w / 2.);
     let inner = Bounds::new(point(b.origin.x + h, b.origin.y + h), size(b.size.width - h * 2., b.size.height - h * 2.));
     if let Ok(p) = rrect_path(PathBuilder::stroke(px(w)), inner, (r - w / 2.).max(0.)).build() { window.paint_path(p, color); }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::{home_offset, logical_line};
+
+    #[test]
+    fn triple_click_selects_one_code_line_without_newlines() {
+        let code = "one\nдва\n\nlast";
+        assert_eq!(&code[logical_line(code, 6)], "два");
+        assert_eq!(logical_line(code, 11), 11..11);
+        assert_eq!(&code[logical_line(code, code.len())], "last");
+    }
+
+    #[test]
+    fn home_toggles_indent_and_respects_visual_continuations() {
+        assert_eq!(home_offset("    abc", 0, 7), 4);
+        assert_eq!(home_offset("    abc", 0, 4), 0);
+        assert_eq!(home_offset("x\n\tword", 2, 7), 3);
+        assert_eq!(home_offset("abc  def", 3, 8), 3);
+        assert_eq!(home_offset("    ", 0, 4), 0);
+    }
 }

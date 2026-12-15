@@ -164,3 +164,37 @@ fn undo_restores_the_levels() {
     c.redo();
     assert_eq!(lv(&c), [0, 0, 1]);
 }
+
+#[test]
+fn indent_excludes_the_line_where_selection_ends_at_column_zero() {
+    let mut c = Core::from_markdown("T\n- a\n- b\n- c");
+    c.set_selection(Pos::new(3, 0), Pos::new(2, 0));
+    assert!(c.change_indent(true));
+    assert_eq!(lv(&c), [0, 0, 1, 0]);
+}
+
+#[test]
+fn new_sibling_keeps_the_previous_items_children_and_numbering() {
+    let mut c = Core::from_markdown("T\n1. a\n    - b\n        - c\n2. d");
+    at(&mut c, 1, 1);
+    c.enter();
+    assert_eq!(c.head, Pos::new(4, 0));
+    c.insert_text("new");
+    assert_eq!(c.markdown(), "T\n1. a\n    - b\n        - c\n2. new\n3. d");
+    assert!(c.undo() && c.undo());
+    assert_eq!(c.markdown(), "T\n1. a\n    - b\n        - c\n2. d");
+}
+
+#[test]
+fn enter_before_a_checked_task_keeps_its_check_with_its_text() {
+    let mut c = Core::from_markdown("T\n- a\n    - [x] done");
+    at(&mut c, 2, 0);
+    c.enter();
+    assert_eq!(c.markdown(), "T\n- a\n    - [ ] \n    - [x] done");
+}
+
+#[test]
+fn deep_headings_round_trip() {
+    let src = "T\n#### a\n##### b\n###### c";
+    assert_eq!(Core::from_markdown(src).markdown(), src);
+}

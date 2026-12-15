@@ -10,8 +10,21 @@ use crate::platform::{self, Pt, Rect};
 
 pub const SEARCH: &str = "__search";
 pub const SETTINGS: &str = "__settings";
-const GLIDE: f32 = 16.;
-const ZONE: f32 = 64.;
+const GLIDE: f32 = 9.;
+const ZONE: f32 = 48.;
+
+// Zero slope at the edge, unit slope at the boundary of the magnetic zone.
+fn pull(gap: f32, scale: f32) -> f32 {
+    let t = (gap / (ZONE * scale)).clamp(0., 1.);
+    gap.max(0.) * t * (2. - t)
+}
+
+// Use the nearer edge even when the window almost fills the display.
+fn settle(pos: i32, start: i32, end: i32, scale: f32) -> i32 {
+    if end <= start { return start; }
+    let nearest = if pos - start <= end - pos { start } else { end };
+    if (pos - nearest).abs() as f32 <= GLIDE * scale { nearest } else { pos.clamp(start, end) }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct V { pub y: f32, pub sc: f32, pub h: f32, pub o: f32, pub lift: f32, pub rot: f32, pub sx: f32 }
@@ -260,6 +273,8 @@ impl Shell {
         let base_h = HF + LIST_TOP + LIST_BOTTOM;
         let min_step = T + 6.;
         let capacity = (((work_h - base_h) / min_step) as usize).clamp(1, 10);
+        // A continuous scroll is a series of fresh animation targets.
+        if scroll != 0 { self.mo.anim_since = Instant::now(); }
         let old_start = self.list_start;
         let count = shown.len();
         self.mo.list_len = count.min(capacity);
@@ -307,7 +322,7 @@ impl Shell {
             let a = anims.entry(id.clone()).or_insert(Anim { cur: from, ..Default::default() });
             a.to = to;
             a.z = 100 - i as i32;
-            if stagger { a.delay = (m - sf) * 0.018; } else if window_changed { a.delay = 0.; }
+            if stagger { a.delay = (m - sf) * 0.018; } else if window_changed || picked { a.delay = 0.; }
         }
         if !listing {
             let a = anims.entry(cur.clone()).or_insert(Anim { cur: hidden, ..Default::default() });
@@ -531,6 +546,7 @@ impl Shell {
 
     pub fn appear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.win.visible();
+        if !shown { self.refresh_current(window, cx); }
         #[cfg(target_os = "macos")]
         if !self.win.foreground() {
             self.win.move_to_pointer_screen();
@@ -585,7 +601,8 @@ impl Shell {
     }
 
     pub fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_now(cx);
+        self.stack.dismiss();
+        if !self.save_now(window, cx) { return; }
         self.palette = false;
         self.capture = None;
         if !self.win.visible() { return; }
@@ -681,27 +698,27 @@ impl Shell {
         }).detach();
     }
 
-    /// near a screen edge the window lags behind the cursor more and more (d*d/zone), so it settles onto the edge smoothly
+    /// Pull each axis independently so a corner can capture both.
     fn drag_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &self.mo.drag else { return };
         let (c0, r0) = (d.c0, d.r0);
         let c = self.win.cursor_pos();
         let (dx, dy) = (c.x - c0.x, c.y - c0.y);
-        if dx.abs() + dy.abs() > 3 { if let Some(d) = &mut self.mo.drag { d.moved = true; } }
+        let s = self.dpi(window);
+        if (dx as f32).hypot(dy as f32) > 3. * s { if let Some(d) = &mut self.mo.drag { d.moved = true; } }
         let moved = self.mo.drag.as_ref().is_some_and(|d| d.moved);
         if !moved { return; }
-        let s = self.dpi(window);
+        self.mo.x_glide = false;
         let mut r = Rect { left: r0.left + dx, top: r0.top + dy, right: r0.right + dx, bottom: r0.bottom + dy };
         if self.mode != Mode::List {
             let work = self.drag_dock_area();
             let (hw, w) = (r.bottom - r.top, r.right - r.left);
             let hf = ((self.eh()) * s).round() as i32;
-            let zone = ZONE * s;
-            let pull = |d: f32| if d <= 0. { 0. } else if d < zone { d * d / zone } else { d };
+            let pull = |d| pull(d, s);
             let (dt, db) = ((r.top - work.top) as f32, (work.bottom - (r.top + hf)) as f32);
             let (dl, dr) = ((r.left - work.left) as f32, (work.right - r.right) as f32);
-            let (pv, top) = if db < dt { let p = pull(db); (p, work.bottom - p.round() as i32 - hf) } else { let p = pull(dt); (p, work.top + p.round() as i32) };
-            let (ph, left) = if dl < dr { let p = pull(dl); (p, work.left + p.round() as i32) } else { let p = pull(dr); (p, work.right - p.round() as i32 - w) };
+            let (pv, top) = if hf >= work.h() { (0., work.top) } else if db < dt { let p = pull(db); (p, work.bottom - p.round() as i32 - hf) } else { let p = pull(dt); (p, work.top + p.round() as i32) };
+            let (ph, left) = if w >= work.w() { (0., r.left.clamp(work.right - w, work.left)) } else if dl < dr { let p = pull(dl); (p, work.left + p.round() as i32) } else { let p = pull(dr); (p, work.right - p.round() as i32 - w) };
             r = Rect { left, top, right: left + w, bottom: top + hw };
             self.mo.docks = self.docks_of(left, top, w, hw, &work, s);
             let k = |v: f32| R * (v / (12. * s)).min(1.);
@@ -732,15 +749,39 @@ impl Shell {
         }
         let work = self.drag_dock_area();
         let (w, hf) = (r.right - r.left, (self.eh() * s).round() as i32);
-        let near = |gap: i32| gap > 0 && (gap as f32) < GLIDE * s;
-        if near(work.bottom - (r.top + hf)) { self.mo.win_y_to = (work.bottom - hf) as f32; }
-        else if near(r.top - work.top) { self.mo.win_y_to = work.top as f32; }
-        if near(r.left - work.left) { self.mo.win_x_to = work.left as f32; }
-        else if near(work.right - (r.left + w)) { self.mo.win_x_to = (work.right - w) as f32; }
+        self.mo.win_y_to = settle(r.top, work.top, work.bottom - hf, s) as f32;
+        // A window wider than the new display must still slide to expose its controls.
+        let far = work.right - w;
+        self.mo.win_x_to = settle(r.left, work.left.min(far), work.left.max(far), s) as f32;
         self.mo.x_glide = self.mo.win_x_to != self.mo.win_x;
         self.mo.docks = self.docks_of(self.mo.win_x_to as i32, self.mo.win_y_to as i32, w, r.bottom - r.top, &work, s);
         self.dock_radii();
         self.mo.edit_top = self.mo.win_y_to as i32;
         self.start_anim(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::{pull, settle, ZONE};
+
+    #[test]
+    fn magnet_tracks_scale_and_joins_free_motion_smoothly() {
+        for scale in [1., 1.25, 2.] {
+            let zone = ZONE * scale;
+            assert_eq!(pull(-1., scale), 0.);
+            assert_eq!(pull(zone + 12., scale), zone + 12.);
+            assert!((pull(zone - 0.1, scale) - (zone - 0.1)).abs() < 0.001);
+            assert!((pull(12. * scale, scale) - pull(12., 1.) * scale).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn release_respects_nearest_edge_and_negative_monitor_origins() {
+        assert_eq!(settle(-1911, -1920, -800, 1.), -1920);
+        assert_eq!(settle(-812, -1920, -800, 2.), -800);
+        assert_eq!(settle(-812, -1920, -800, 1.), -812);
+        assert_eq!(settle(8, 0, 11, 1.), 11);
+        assert_eq!(settle(30, 0, -5, 1.), 0);
     }
 }

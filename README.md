@@ -44,6 +44,14 @@ These bindings are for Windows and Linux. On macOS, `Command` takes the place of
 | --- | --- |
 | `Ctrl+Alt+Space` | Show or hide Notedd from anywhere |
 | `Ctrl+Alt+N` | New note from anywhere |
+| `Ctrl+C` / `Ctrl+X` without a selection | Copy or cut the line. `Ctrl+V` without a selection pastes it above the current line |
+| `Alt+↑` / `Alt+↓` | Move the current line or selected lines |
+| `Alt+Shift+↑` / `Alt+Shift+↓` | Duplicate lines above or below |
+| `Ctrl+D` | Duplicate lines below |
+| `Ctrl+Shift+K` | Delete lines |
+| `Tab` / `Shift+Tab` | Indent or outdent list items or selected Markdown lines |
+| `Ctrl+Tab` (Control on Mac too) | Return to the previous note or switch pages in Settings |
+| `Ctrl+O` | Open a Markdown file |
 | `Ctrl+N` | New note |
 | `Ctrl+P` | Open the note stack |
 | `Ctrl+F` | Find in the current note |
@@ -59,6 +67,24 @@ These bindings are for Windows and Linux. On macOS, `Command` takes the place of
 
 You can change the bindings under **Settings → Shortcuts**. Settings also has themes and a language picker for English, Russian, and Simplified Chinese.
 
+See the installed version under **Settings → General** and select **Check for updates**. When an update is available, Notedd can open the installer on Windows and macOS or download the archive on Linux.
+
+Line commands act on the whole logical line, including wrapped text. On Mac, use Option for Alt. During a session, Notedd keeps the selection, scroll position and undo history for the last eight notes you left. External text changes and switching editor modes reset that history.
+
+If the stack finds no exact matches, it tries the other keyboard layout (English or Russian), then allows one typo for a single word of 4 to 48 letters.
+
+Press `Home` (`⌘←` on Mac) to jump to the first character after indentation. Press it again to reach the left edge. Type an opening bracket or quote to wrap selected text. Backspace removes both characters of an empty auto-inserted pair.
+
+Select text on one line and press `Ctrl+F` (`⌘F` on Mac) to search for it. Use `Enter` for the next match and `Shift+Enter` for the previous one.
+
+## Markdown files and sync
+
+Press `Ctrl+O` (`⌘O` on Mac), drop a `.md` or `.markdown` file into the editor, or run `notedd "path to file.md"`. Finder also offers **Open With → Notedd**. Files outside the notes folder open in Markdown mode and autosave in place. Their cards stay in the stack until you quit. Deleting an external card closes the file and leaves it on disk.
+
+To sync, use a folder your cloud client keeps locally on both devices. Under **Settings → General → Notes folder**, choose **Move…** on the first device and select an empty synced folder. Wait for it to sync, then choose **Switch…** on the second device and select the same folder. Its previous notes stay in their original folder.
+
+Open the stack (`Ctrl+P`, or `⌘P` on Mac) to refresh the files. If another app changes or deletes a file before autosave, Notedd writes your edits to a sibling file with `-conflict-` in its name.
+
 ## Where the notes go
 
 Each note is a Markdown file. The first line is the title. They go in `Documents\Notedd` by default, and you can pick another folder in Settings. On Windows, app settings live in `%APPDATA%\Notedd\settings.txt`.
@@ -67,11 +93,21 @@ Headings, lists, quotes, code, links and checkboxes render as you type. Click a 
 
 Use `==text==` for a highlight, or select something and press `Ctrl+Shift+H`.
 
-Under **Settings → General → Editor**, pick **Markdown** to see the markup or **Simple** to hide it while you write. In Simple mode, select text and right-click to format it. `Ctrl+B` toggles bold, `Ctrl+I` italic, `Ctrl+Shift+S` strikethrough, and `Ctrl+E` inline code. Both modes save the same Markdown files.
+Under **Settings → General → Editor**, pick **Markdown** to see the markup or **Simple** to hide it while you write. Select text with the mouse to show the formatting toolbar. Press `Esc` to dismiss it and keep the selection. `Ctrl+B` toggles bold, `Ctrl+I` italic, `Ctrl+Shift+S` strikethrough, and `Ctrl+E` inline code. Both modes save the same Markdown files.
+
+Click the arrow beside a heading to fold the section up to the next heading of the same or higher level. Find expands the section containing the match. Fold state stays in memory with the cursor position for the last eight notes.
+
+In **Simple** mode, use `Tab` or `Shift+Tab` to change the indentation of an item and its children. Press `Enter` at the end of a parent item to add a sibling after its children.
 
 You can paste a screenshot or drop an image file into a note. Notedd saves the image in an `assets` folder next to the notes and puts a relative Markdown link in the file. Note colors are stored in the YAML front matter.
 
-Deleted notes go to the Recycle Bin (the Trash on macOS and Linux) when the system can put them there. If that fails, Notedd deletes the file directly.
+### Favorites, filters and trash
+
+Right-click a card and choose **Add to favorites**. Stars preserve the stack order. Click the count beside search to combine favorites and color filters. Choose **All notes** to clear both filters.
+
+Hold Space with an empty search or after selecting a card with the arrow keys to preview its text. While typing a query, Space separates words.
+
+Click the count and choose **Recently deleted** → **Restore**. Notedd keeps deleted files and favorite markers in the hidden `.notedd` subfolder of your notes folder. There is no automatic expiry. If the original name is taken, the restored file gets a new name. Include `.notedd` when syncing the folder. External files keep their stars until you close them or quit the app.
 
 ## Building it
 

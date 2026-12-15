@@ -9,19 +9,6 @@ const FORMAT_START: usize = 5;
 const GROUP_GAP: f32 = 10.;
 const ENTRY: f32 = 0.14;
 
-const GLYPHS: [&str; 10] = [
-    "M7 3L3 7l4 4M3 7h6l3 1.5 1 2.5-1 2H8",
-    "M3 3h2l2 2-2 2H3L2 5zM3 9h2l2 2-2 2H3l-1-2zM6 6l7 7M6 10l7-7",
-    "M6 6h7v7H6zM3 10V3h7",
-    "M5 4H3v10h10V4h-2M6 2h4l1 2-1 2H6L5 4z",
-    "M6 3H3v3M10 3h3v3M13 10v3h-3M6 13H3v-3M6 7h4M6 9h4",
-    "M5 13V3h4l2 1v2L9 8H5M9 8l3 1v2l-2 2H5",
-    "M7 3h6M3 13h6M10 3L6 13",
-    "M11 4L9 3H6L4 5v1l2 2 4 1 2 1v1l-2 2H6l-2-1M2 8h12",
-    "M5 5L2 8l3 3M11 5l3 3-3 3M9 4l-2 8",
-    "M4 9l6-6 3 3-6 6H4zM4 12l-1 2M8 14h5",
-];
-
 pub struct EMenu {
     pub x: f32,
     pub y: f32,
@@ -75,7 +62,7 @@ impl Shell {
         x = x.min(vw - w).max(0.);
         y = y.min(vh - menu_h()).max(0.);
         let mut enabled = [true; 10];
-        for i in [1, 2, 5, 6, 7, 8, 9] { enabled[i] = sel; }
+        for i in [5, 6, 7, 8, 9] { enabled[i] = sel; }
         self.emenu = Some(EMenu { x, y, w, t0: Instant::now(), hot: None, pressed: None, enabled, labels });
         cx.notify();
     }
@@ -141,7 +128,7 @@ impl Shell {
                     window.paint_quad(fill(r, al(ink, if pressed == Some(i) { 0.15 } else { 0.09 } * o)).corner_radii(px(7.)));
                 }
                 let a = if enabled[i] { 1. } else { 0.34 };
-                glyph(window, GLYPHS[i], ox + 23., ry + ROW / 2., 16., 1.25, al(ink, a * o), false);
+                glyph(window, MENU_GLYPHS[i], ox + 23., ry + ROW / 2., 16., 1.25, al(ink, a * o), false);
                 text(window, cx, &labels[i].0, point(px(ox + 42.), px(ry + (ROW - 18.2) / 2.)), 13., FontWeight::NORMAL, al(ink, a * o), w - 58.);
                 let kw = text_width(window, &labels[i].1, 12., FontWeight::NORMAL);
                 text(window, cx, &labels[i].1, point(px(ox + w - 16. - kw), px(ry + (ROW - 16.8) / 2.)), 12., FontWeight::NORMAL, al(c(th.ink2), 0.85 * a * o), kw + 4.);

@@ -35,12 +35,14 @@ pub struct Note {
     pub opened: u64,
     pub lower: String,
     front_matter: Option<FrontMatter>,
+    original: Option<String>,
+    pub external: Option<PathBuf>,
 }
 
 impl Note {
     pub fn new(id: String, color: usize, text: String, mtime: u64) -> Note {
         let lower = text.to_lowercase();
-        Note { id, color, text, mtime, opened: 0, lower, front_matter: None }
+        Note { id, color, text, mtime, opened: 0, lower, front_matter: None, original: None, external: None }
     }
     pub fn set_text(&mut self, text: String) { self.lower = text.to_lowercase(); self.text = text; }
     pub fn title(&self) -> &str {
@@ -150,8 +152,74 @@ impl Note {
         let color = header.as_ref().map_or(0, |h| h.color);
         let mut note = Self::new(id, color, body.replace("\r\n", "\n"), mtime);
         note.front_matter = header;
+        note.original = Some(raw.to_owned());
         note
     }
+}
+
+impl Note {
+    pub fn path(&self, dir: &Path) -> PathBuf {
+        self.external.clone().unwrap_or_else(|| dir.join(format!("{}.md", self.id)))
+    }
+
+    pub fn persisted(&self) -> bool { self.original.is_some() }
+
+    pub fn current(&self, dir: &Path) -> bool {
+        match &self.original {
+            Some(raw) => fs::read(self.path(dir)).is_ok_and(|data| data == raw.as_bytes()),
+            None => !self.path(dir).exists(),
+        }
+    }
+
+    /// Never overwrite a file that changed since it was opened. Return true
+    /// when the edit was published under a new name next to the original.
+    pub fn commit(&mut self, dir: &Path) -> io::Result<bool> {
+        let path = self.path(dir);
+        let result = save_if_current(&path, self.original.as_deref(), &self.text, self.color);
+        match result {
+            Ok(Some(data)) => self.original = Some(data),
+            Ok(None) => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => {
+                self.save_copy(dir, format!("{}-conflict-{}", self.id, now_ft()))?;
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(false)
+    }
+
+    pub fn save_copy(&mut self, dir: &Path, id: String) -> io::Result<()> {
+        let data = encode(self);
+        let path = self.path(dir).with_file_name(format!("{id}.md"));
+        write_new_note(&path, data.as_bytes())?;
+        self.id = id;
+        if self.external.is_some() { self.external = Some(path); }
+        self.original = Some(data);
+        Ok(())
+    }
+}
+
+pub fn is_markdown(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e|
+        e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+pub fn open_markdown(dir: &Path, path: &Path) -> io::Result<Note> {
+    let path = path.canonicalize()?;
+    if !is_markdown(&path) || !path.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a Markdown file"));
+    }
+    let raw = fs::read_to_string(&path)?;
+    let mtime = fs::metadata(&path)?.modified().map(to_ft).unwrap_or(0);
+    let mut n = Note::from_markdown(format!("external-{}", now_ft()), &raw, mtime);
+    let local = path.parent() == dir.canonicalize().ok().as_deref()
+        && path.extension().is_some_and(|e| e == "md");
+    if let Some(id) = path.file_stem().and_then(|s| s.to_str()).filter(|_| local) {
+        n.id = id.to_owned();
+    } else {
+        n.external = Some(path);
+    }
+    Ok(n)
 }
 
 pub fn load(dir: &Path) -> Vec<Note> {
@@ -208,13 +276,27 @@ pub fn save_if_current(path: &Path, original: Option<&str>, text: &str, color: u
     let mut note = Note::from_markdown(String::new(), original.unwrap_or_default(), 0);
     note.set_text(text.to_owned());
     note.color = color;
-    let data = encode(&note);
+    let mut data = encode(&note);
     if let Some(original) = original {
-        if fs::read(path)? != original.as_bytes() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The note was changed by another application"));
+        let check = || -> io::Result<()> {
+            if fs::read(path)? != original.as_bytes() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The note was changed by another application"));
+            }
+            Ok(())
+        };
+        if same_markdown(original, &data) { check()?; return Ok(None); }
+        if original.contains("\r\n") && !original.replace("\r\n", "").contains('\n') {
+            data = data.replace("\r\n", "\n").replace('\n', "\r\n");
         }
-        if same_markdown(original, &data) { return Ok(None); }
-        replace_file(path, data.as_bytes())?;
+        let permissions = fs::metadata(path)?.permissions();
+        if permissions.readonly() { return Err(io::ErrorKind::PermissionDenied.into()); }
+        let temp = write_temp(path, data.as_bytes())?;
+        // Check after staging so a sync during the write is detected, too.
+        let result = fs::set_permissions(&temp, permissions)
+            .and_then(|_| check())
+            .and_then(|_| fs::rename(&temp, path));
+        if result.is_err() { let _ = fs::remove_file(&temp); }
+        result?;
     } else {
         write_new_note(path, data.as_bytes())?;
     }
@@ -287,7 +369,7 @@ pub fn move_notes(from: &Path, to: &Path, commit: impl FnOnce() -> io::Result<()
             let name = entry.file_name();
             let kind = entry.file_type()?;
             let note = !kind.is_dir() && Path::new(&name).extension().is_some_and(|e| e == "md");
-            let assets = name == "assets" && !kind.is_file();
+            let assets = (name == "assets" || name == ".notedd") && !kind.is_file();
             if note || assets {
                 copy_for_move(&from, &to, Path::new(&name), &mut copied, &mut directories)?;
             }
@@ -385,6 +467,40 @@ mod tests {
     }
 
     #[test]
+    fn external_edits_stay_beside_original_and_detect_conflicts() {
+        let dir = TestDir::new();
+        let library = TestDir::new();
+        let path = dir.0.join("Пример 1.MD");
+        fs::write(&path, "---\nkey: value\n---\nold").unwrap();
+        let mut note = open_markdown(&library.0, &path).unwrap();
+        assert!(note.external.is_some());
+        note.set_text("local".into());
+        assert!(!note.commit(&library.0).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "---\nkey: value\n---\nlocal");
+        fs::write(&path, "remote").unwrap();
+        note.set_text("another edit".into());
+        assert!(note.commit(&library.0).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "remote");
+        assert!(fs::read_to_string(note.path(&library.0)).unwrap().ends_with("another edit"));
+        assert!(load(&library.0).is_empty());
+    }
+
+    #[test]
+    fn opening_library_file_reuses_id_and_detects_remote_deletion() {
+        let dir = TestDir::new();
+        let path = dir.0.join("note.md");
+        fs::write(&path, "old").unwrap();
+        let mut n = open_markdown(&dir.0, &path).unwrap();
+        assert_eq!(n.id, "note");
+        assert!(n.external.is_none());
+        fs::remove_file(&path).unwrap();
+        n.set_text("edit".into());
+        assert!(n.commit(&dir.0).unwrap());
+        assert!(!path.exists());
+        assert_eq!(load(&dir.0)[0].text, "edit");
+    }
+
+    #[test]
     fn saving_markdown_preserves_front_matter() {
         let dir = TestDir::new();
         let path = dir.0.join("note.md");
@@ -415,6 +531,19 @@ mod tests {
         let saved = fs::read_to_string(path).unwrap();
         assert_eq!(saved.replace("# notedd-color: fog\n", ""), original);
         assert_eq!(load(&dir.0)[0].color, 2);
+    }
+
+    #[test]
+    fn repeated_checked_edits_preserve_windows_line_endings() {
+        let dir = TestDir::new();
+        let path = dir.0.join("test.md");
+        fs::write(&path, "Title\r\nBody\r\n").unwrap();
+        let mut n = open_markdown(&dir.0, &path).unwrap();
+        for text in ["first", "second"] {
+            n.set_text(format!("Title\n{text}\n"));
+            assert!(!n.commit(&dir.0).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("Title\r\n{text}\r\n"));
+        }
     }
 
     #[test]

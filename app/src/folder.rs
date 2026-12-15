@@ -222,3 +222,16 @@ pub fn text_width(window: &mut Window, s: &str, size: f32, weight: FontWeight) -
     };
     f32::from(window.text_system().shape_line(shown, px(size), &[run], None).width)
 }
+
+pub const MENU_GLYPHS: [&str; 10] = [
+    "M7 3L3 7l4 4M3 7h6l3 1.5 1 2.5-1 2H8",
+    "M3 3h2l2 2-2 2H3L2 5zM3 9h2l2 2-2 2H3l-1-2zM6 6l7 7M6 10l7-7",
+    "M6 6h7v7H6zM3 10V3h7",
+    "M5 4H3v10h10V4h-2M6 2h4l1 2-1 2H6L5 4z",
+    "M6 3H3v3M10 3h3v3M13 10v3h-3M6 13H3v-3M6 7h4M6 9h4",
+    "M5 13V3h4l2 1v2L9 8H5M9 8l3 1v2l-2 2H5",
+    "M7 3h6M3 13h6M10 3L6 13",
+    "M11 4L9 3H6L4 5v1l2 2 4 1 2 1v1l-2 2H6l-2-1M2 8h12",
+    "M5 5L2 8l3 3M11 5l3 3-3 3M9 4l-2 8",
+    "M4 9l6-6 3 3-6 6H4zM4 12l-1 2M8 14h5",
+];

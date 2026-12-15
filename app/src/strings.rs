@@ -3,6 +3,19 @@ use crate::locale::Message;
 
 pub const SETTINGS: Message = Message("Settings", "Настройки", "设置");
 pub const GENERAL: Message = Message("General", "Общие", "常规");
+pub const UPDATE_CHECK: Message = Message("Check for updates", "Проверить обновления", "检查更新");
+pub const UPDATE_CHECKING: Message = Message("Checking…", "Проверяю…", "正在检查…");
+pub const UPDATE_CURRENT: Message = Message("Notedd is up to date", "Установлена последняя версия Notedd", "Notedd 已是最新版本");
+pub const UPDATE_CHECK_FAILED: Message = Message("Could not check for updates", "Не удалось проверить обновления", "无法检查更新");
+pub const UPDATE_INSTALL: Message = Message("Install", "Установить", "安装");
+pub const UPDATE_DOWNLOAD: Message = Message("Download", "Скачать", "下载");
+pub const UPDATE_RELEASE: Message = Message("Open release", "Открыть релиз", "打开发布页");
+#[cfg(any(target_os = "macos", windows))]
+pub const UPDATE_DOWNLOADING: Message = Message("Downloading installer…", "Скачиваю установщик…", "正在下载安装程序…");
+#[cfg(any(target_os = "macos", windows))]
+pub const UPDATE_INSTALL_FAILED: Message = Message("Could not open the update installer", "Не удалось запустить установщик обновления", "无法打开更新安装程序");
+#[cfg(any(target_os = "macos", windows))]
+pub const UPDATE_INSTALLER_OPENED: Message = Message("Installer opened", "Установщик открыт", "已打开安装程序");
 pub const SHORTCUTS: Message = Message("Shortcuts", "Сочетания клавиш", "快捷键");
 pub const COLORS: Message = Message("Colors", "Цвета", "颜色");
 pub const LANGUAGE: Message = Message("Language", "Язык", "语言");
@@ -93,3 +106,25 @@ pub const WELCOME: Message = Message(
     "Notedd\nБыстрые заметки. Ctrl+Alt+Space открывает окно из любого места. Ctrl+P: все заметки, Ctrl+F: поиск, Ctrl+N: новая.\n- список начинается с «- »\n1. а нумерованный с «1. »",
     "Notedd\n随手记下灵感。Ctrl+Alt+Space 可随时打开 Notedd。Ctrl+P 查看所有笔记，Ctrl+F 查找，Ctrl+N 新建笔记。\n- 用“- ”开始项目列表\n1. 用“1. ”开始编号列表",
 );
+
+pub const OPEN_MD: Message = Message("Open Markdown", "Открыть Markdown", "打开 Markdown");
+pub const OPEN_FAILED: Message = Message("Cannot open Markdown file", "Не удалось открыть Markdown", "无法打开 Markdown 文件");
+pub const SAVE_FAILED: Message = Message("Could not save changes", "Не удалось сохранить изменения", "无法保存更改");
+pub const CONFLICT: Message = Message("File changed elsewhere. Saved a copy.", "Файл изменён извне. Сохранена копия.", "文件已在其他地方更改，已保存副本");
+pub const REFRESH: Message = Message("File changed. Reopen the stack.", "Файл изменился. Откройте список заново.", "文件已更改，请重新打开列表");
+pub const USE_FOLDER: Message = Message("Switch…", "Сменить…", "切换…");
+pub const SWITCH_NOTES: Message = Message("Use folder without moving notes", "Выбрать папку без переноса заметок", "使用文件夹并保留原笔记");
+pub const SWITCH_FAILED: Message = Message("Cannot switch folders", "Не удалось сменить папку", "无法切换文件夹");
+
+pub const AUTO_HIDE: Message = Message("Hide on focus loss", "Скрывать при потере фокуса", "失去焦点时隐藏");
+
+pub const FAVORITES: Message = Message("Favorites", "Избранное", "收藏");
+pub const ADD_FAV: Message = Message("Add to favorites", "В избранное", "加入收藏");
+pub const REMOVE_FAV: Message = Message("Remove favorite", "Убрать из избранного", "取消收藏");
+pub const ALL_CARDS: Message = Message("All notes", "Все заметки", "全部笔记");
+pub const DELETED: Message = Message("Recently deleted", "Удалённые заметки", "已删除的笔记");
+pub const EMPTY_TRASH: Message = Message("No deleted notes", "Корзина пуста", "回收站为空");
+pub const RESTORE: Message = Message("Restore", "Восстановить", "恢复");
+pub const NO_CARDS: Message = Message("No matching notes. Click the count to change filters.", "Нет заметок. Нажмите на счётчик, чтобы сменить фильтры.", "没有符合条件的笔记。点击计数更改筛选条件。");
+pub const CLOSE_FILE: Message = Message("Close file", "Закрыть файл", "关闭文件");
+pub const TRASH_ERROR: Message = Message("Check access to the trash folder", "Проверьте доступ к папке корзины", "请检查回收站目录权限");

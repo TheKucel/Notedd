@@ -151,7 +151,7 @@ pub const MISSING_H: f32 = 64.;
 const MAX_PIC_H: f32 = 520.;
 
 impl ShapeCache {
-    pub fn layout(&mut self, doc: &Doc, width: f32, th: &Theme, salt: u64, scale: f32, single: bool, pics: &mut Pictures, window: &mut Window) -> Layout {
+    pub fn layout(&mut self, doc: &Doc, hidden: &[bool], width: f32, th: &Theme, salt: u64, scale: f32, single: bool, pics: &mut Pictures, window: &mut Window) -> Layout {
         let salt = salt ^ (scale.to_bits() as u64) << 32 ^ single as u64;
         self.entries.resize_with(doc.blocks.len(), || None);
         self.entries.truncate(doc.blocks.len());
@@ -164,6 +164,11 @@ impl ShapeCache {
             // each level of a nested list moves the item (and its marker) in by one step
             if !single && b.kind.is_list() { m.indent += nesting[i] as f32 * LEVEL_STEP; }
             let m = m.scaled(scale);
+            if hidden.get(i).copied().unwrap_or(false) {
+                // Preserve block indices, skip shaping text and loading pictures.
+                out.blocks.push(BlockBox { y, h: 0., x: 0., w: 0., m, lines: Vec::new(), top: 0., img: None });
+                continue;
+            }
             let text_w = (width - m.indent - 2. * m.pad).max(40.);
             y += m.before + prev_after;
             let top = m.pad;
@@ -229,10 +234,44 @@ impl Layout {
         (b.x, base_y, b.m.lh)
     }
 
+    // A soft wrap has two caret locations for the same byte offset. GPUI
+    // returns the upstream one. Keep the downstream one when moving to x=0.
+    pub fn caret_point(&self, p: Pos, downstream: bool) -> (f32, f32, f32) {
+        let (x, y, lh) = self.point_of(p);
+        if downstream {
+            let b = &self.blocks[p.block];
+            if let Some(l) = b.lines.iter().rev().find(|l| l.start <= p.off) {
+                let runs = &l.shaped.unwrapped_layout.runs;
+                if l.shaped.wrap_boundaries().iter().any(|w|
+                    runs[w.run_ix].glyphs[w.glyph_ix].index == p.off - l.start
+                ) { return (b.x, y + lh, lh); }
+            }
+        }
+        (x, y, lh)
+    }
+
+    // Move by rendered rows, excluding margins, code padding and image height.
+    pub fn adjacent_row(&self, block: usize, y: f32, up: bool) -> Option<f32> {
+        let b = &self.blocks[block];
+        let first = b.y + b.top;
+        let last = |b: &BlockBox| b.y + b.top + b.lines.last().map_or(0., |l|
+            l.y + b.m.lh * l.shaped.wrap_boundaries().len() as f32);
+        let target = y + if up { -b.m.lh } else { b.m.lh };
+        if target >= first - 0.5 && target <= last(b) + 0.5 {
+            return Some(target + b.m.lh * 0.5);
+        }
+        let other = if up {
+            self.blocks[..block].iter().rev().find(|b| b.h > 0.)
+        } else {
+            self.blocks[block + 1..].iter().find(|b| b.h > 0.)
+        }?;
+        Some((if up { last(other) } else { other.y + other.top }) + other.m.lh * 0.5)
+    }
+
     pub fn block_at(&self, y: f32) -> usize {
-        for (i, b) in self.blocks.iter().enumerate() {
-            let next_y = self.blocks.get(i + 1).map_or(f32::MAX, |n| n.y);
-            if y < (b.y + b.h + next_y) / 2. || i + 1 == self.blocks.len() { return i; }
+        let mut visible = self.blocks.iter().enumerate().filter(|(_, b)| b.h > 0.).peekable();
+        while let Some((i, b)) = visible.next() {
+            if visible.peek().is_none_or(|(_, next)| y < (b.y + b.h + next.y) / 2.) { return i; }
         }
         0
     }
@@ -244,8 +283,12 @@ impl Layout {
         if b.lines.is_empty() { return Pos::new(i, 0); }
         let ry = y - b.y - b.top;
         let l = b.lines.iter().rev().find(|l| ry >= l.y).unwrap_or(&b.lines[0]);
+        let lh = px(b.m.lh);
         let pt = point(px(x - b.x), px((ry - l.y).max(0.)));
-        let ix = l.shaped.closest_index_for_position(pt, px(b.m.lh)).unwrap_or_else(|e| e);
+        if pt.y >= l.shaped.size(lh).height {
+            return Pos::new(i, l.start + l.shaped.len());
+        }
+        let ix = l.shaped.closest_index_for_position(pt, lh).unwrap_or_else(|e| e);
         Pos::new(i, l.start + ix.min(l.shaped.len()))
     }
 
@@ -253,6 +296,7 @@ impl Layout {
     pub fn rects(&self, block: usize, a: usize, b: usize, to_edge: bool) -> Vec<(f32, f32, f32, f32)> {
         let bb = &self.blocks[block];
         let mut out = Vec::new();
+        if bb.h == 0. { return out; }
         let lh = bb.m.lh;
         let right = bb.x + bb.w;
         if bb.lines.is_empty() {
@@ -271,5 +315,53 @@ impl Layout {
         while y < y2 - 1. { out.push((bb.x, y, right - bb.x, lh)); y += lh; }
         out.push((bb.x, y2, (x2 - bb.x + edge).max(0.), lh));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{metrics, BlockBox, Layout, Line};
+    use gpui::{px, LineLayout, WrappedLine};
+    use notedd_editor::model::{Kind, Pos};
+    use std::sync::Arc;
+
+    #[test]
+    fn arrows_cross_gaps_and_empty_blocks_one_row_at_a_time() {
+        let block = |y, rows: usize| {
+            let m = metrics(&Kind::Para, 1);
+            BlockBox {
+                y, h: m.lh * rows.max(1) as f32, x: 0., w: 100., m, top: 0., img: None,
+                lines: (0..rows).map(|i| Line { start: i, y: i as f32 * 23., shaped: WrappedLine::default() }).collect(),
+            }
+        };
+        let layout = Layout { blocks: vec![block(0., 2), block(70., 0), block(110., 1)], ..Default::default() };
+        assert_eq!(layout.adjacent_row(1, 70., true), Some(34.5));
+        assert_eq!(layout.adjacent_row(0, 23., false), Some(81.5));
+        assert_eq!(layout.adjacent_row(0, 23., true), Some(11.5));
+        assert_eq!(layout.adjacent_row(1, 70., false), Some(121.5));
+        assert_eq!(layout.adjacent_row(0, 0., true), None);
+        assert_eq!(layout.adjacent_row(2, 110., false), None);
+    }
+
+    #[test]
+    fn point_below_last_line_maps_to_document_end() {
+        let text = "Last sentence";
+        let mut shaped = WrappedLine::default();
+        Arc::get_mut(&mut *shaped).unwrap().unwrapped_layout = Arc::new(LineLayout {
+            len: text.len(),
+            width: px(100.),
+            ..Default::default()
+        });
+        let m = metrics(&Kind::Para, 0);
+        let layout = Layout {
+            blocks: vec![BlockBox {
+                y: 0., h: m.lh, x: 0., w: 100., m, top: 0., img: None,
+                lines: vec![Line { start: 0, y: 0., shaped }],
+            }],
+            ..Default::default()
+        };
+        let end = Pos::new(0, text.len());
+        let (x, y, lh) = layout.point_of(end);
+        assert_eq!(layout.pos_at(x, y + lh * 1.5), end);
     }
 }

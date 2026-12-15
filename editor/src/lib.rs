@@ -2,6 +2,9 @@
 //! All structural changes go through `Core`; Markdown is only the file format.
 
 pub mod core;
+mod format;
+mod lines;
+pub use lines::LineEdit;
 pub mod markdown;
 pub mod model;
 

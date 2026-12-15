@@ -100,6 +100,26 @@ fn level_for(open: &mut Vec<usize>, width: usize) -> u8 {
     (open.len() - 1).min(MAX_INDENT as usize) as u8
 }
 
+/// Track fenced examples in a source view, including both delimiter lines.
+#[derive(Default)]
+pub struct Fence(Option<(u8, usize)>);
+
+impl Fence {
+    pub fn in_code(&mut self, text: &str) -> bool {
+        let line = text.trim_start_matches(' ');
+        if text.len() - line.len() > 3 { return self.0.is_some(); }
+        let Some(&c) = line.as_bytes().first() else { return self.0.is_some() };
+        if !matches!(c, b'~' | b'`') { return self.0.is_some(); }
+        let len = line.bytes().take_while(|&ch| ch == c).count();
+        if let Some((marker, n)) = self.0 {
+            if marker == c && len >= n && line[len..].trim().is_empty() { self.0 = None; }
+            return true;
+        }
+        if len >= 3 && !(c == b'`' && line[len..].contains('`')) { self.0 = Some((c, len)); }
+        self.0.is_some()
+    }
+}
+
 pub fn parse_blocks(src: &str) -> Vec<Block> {
     let lines: Vec<&str> = src.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let mut out: Vec<Block> = Vec::new();
@@ -126,7 +146,7 @@ pub fn parse_blocks(src: &str) -> Vec<Block> {
         i += 1;
         let n = t.bytes().take_while(|&c| c == b'#').count();
         let block = if (1..=6).contains(&n) && t[n..].starts_with(' ') {
-            Block { kind: Kind::Heading(n.min(3) as u8), runs: parse_inline(&t[n + 1..]), indent: 0 }
+            Block { kind: Kind::Heading(n as u8), runs: parse_inline(&t[n + 1..]), indent: 0 }
         } else if let Some(r) = t.strip_prefix('>') {
             Block { kind: Kind::Quote, runs: parse_inline(r.strip_prefix(' ').unwrap_or(r)), indent: 0 }
         } else if let Some(path) = md::image_path(&line.encode_utf16().collect::<Vec<_>>()) {

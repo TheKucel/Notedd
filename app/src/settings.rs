@@ -33,13 +33,14 @@ pub struct Prefs {
     pub cards: [[u32; MAX_CARDS]; 3],
     pub ncards: usize,
     pub pinned: bool,
+    pub auto_hide: bool,
     pub ink: [Option<u32>; 3],
     pub accent: [Option<u32>; 3],
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { language: None, simple_editor: true, theme: 0, scale: 100, dir: 0, far: false, speed: 1, keys: if cfg!(target_os = "macos") { mac_default_keys() } else { DEFAULT_KEYS }, cards: DEFAULT_CARDS, ncards: 6, pinned: false, ink: [None; 3], accent: [None; 3] }
+        Prefs { language: None, simple_editor: true, theme: 0, scale: 100, dir: 0, far: false, speed: 1, keys: if cfg!(target_os = "macos") { mac_default_keys() } else { DEFAULT_KEYS }, cards: DEFAULT_CARDS, ncards: 6, pinned: false, auto_hide: false, ink: [None; 3], accent: [None; 3] }
     }
 }
 
@@ -104,6 +105,7 @@ pub fn load() -> Prefs {
             "speed" => p.speed = (n as u8).min(2),
             "hk_mods" => p.keys[0].0 = n,
             "hk_vk" => if n != 0 { p.keys[0].1 = n },
+            "auto_hide" => p.auto_hide = n != 0,
             "pinned" => p.pinned = n != 0,
             "ncards" => p.ncards = n.clamp(1, MAX_CARDS as u32) as usize,
             _ => {
@@ -133,6 +135,7 @@ pub fn save(p: &Prefs) {
     #[cfg(target_os = "macos")]
     { s += "mac_keys=1\n"; }
     for (i, (m, vk)) in p.keys.iter().enumerate() { s += &format!("key{i}={m},{vk}\n"); }
+    s += &format!("auto_hide={}\n", p.auto_hide as u8);
     s += &format!("ncards={}\npinned={}\n", p.ncards, p.pinned as u8);
     let h = |c: Option<u32>| c.map(|c| format!("{c:06x}")).unwrap_or_default();
     for t in 0..3 {
@@ -218,11 +221,4 @@ pub fn notes_dir() -> PathBuf {
 
 fn dirs_documents() -> PathBuf {
     dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents"))).unwrap_or_else(std::env::temp_dir)
-}
-
-/// a note the user deletes goes to the Recycle Bin / Trash; where there is none the file is removed
-pub fn trash(dir: &std::path::Path, id: &str) {
-    let path = dir.join(format!("{id}.md"));
-    if !path.exists() { return; }
-    if trash::delete(&path).is_err() || path.exists() { let _ = std::fs::remove_file(&path); }
 }

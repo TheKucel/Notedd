@@ -161,3 +161,29 @@ fn numbered_list_editing() {
     assert_eq!(c.doc.blocks[2].kind, Kind::Para);
     assert!(matches!(c.doc.blocks[1].kind, Kind::Todo(false)));
 }
+
+#[test]
+fn line_commands_restore_exact_selection_and_document() {
+    use crate::LineEdit::*;
+    let mut r = Rng(42);
+    for _ in 0..200 {
+        let mut c = Core::from_markdown("Title\nслово\n- item\n    - child\n![](p.png)\n```rs\n😀\nabc\n```\ntail");
+        for _ in 0..30 {
+            let a = rand_pos(&c, &mut r);
+            let b = if r.below(2) == 1 { a } else { rand_pos(&c, &mut r) };
+            c.set_selection(a, b);
+            let before = c.doc.clone();
+            let op = [MoveUp, MoveDown, CopyUp, CopyDown, Delete][r.below(5)];
+            if !c.edit_lines(op) {
+                assert_eq!(before, c.doc);
+                continue;
+            }
+            check(&c, "line command");
+            assert!(c.undo());
+            assert_eq!(before, c.doc);
+            assert_eq!((a, b), (c.anchor, c.head));
+            assert!(c.redo());
+            if c.doc.blocks.len() > 100 { break; }
+        }
+    }
+}

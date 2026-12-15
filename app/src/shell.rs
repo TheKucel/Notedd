@@ -8,12 +8,16 @@ mod motion;
 mod setui;
 #[path = "emenu.rs"]
 mod emenu;
+#[path = "stack.rs"]
+mod stack;
+use crate::collection;
 use motion::{Anim, Ease, Motion, V, SEARCH, SETTINGS};
 use crate::locale::{self, Language};
 use crate::settings::{self, Prefs, DEFAULT_CARDS, KEYS, MAX_CARDS};
 use crate::strings as ui;
 use crate::system::{self, Cmd};
 use crate::theme::{c, theme_kind, AppTheme};
+use crate::updater;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use notedd_core::store::{self, Note};
@@ -24,7 +28,7 @@ use crate::platform::{self, LocalTime, Win};
 
 actions!(
     shell,
-    [NewNote, AllNotes, FindInNote, OpenSettings, TogglePin, QuitApp, NoteColor, DeleteNote, ZoomIn, ZoomOut, ZoomReset, Escape, NextPage]
+    [OpenMarkdown, NewNote, AllNotes, FindInNote, OpenSettings, TogglePin, QuitApp, NoteColor, DeleteNote, ZoomIn, ZoomOut, ZoomReset, Escape, NextPage]
 );
 
 
@@ -79,6 +83,7 @@ pub struct Shell {
     back: Mode,
     body: Entity<Editor>,
     search: Entity<Editor>,
+    alternatives: std::collections::HashMap<String, String>,
     findbox: Entity<Editor>,
     hexes: Vec<Entity<Editor>>,
     find_open: bool,
@@ -94,12 +99,18 @@ pub struct Shell {
     capture: Option<usize>,
     toast: Option<SharedString>,
     toast_gen: u32,
-    deleted: Option<Note>,
+    deleted: Option<collection::Deleted>,
+    stack: stack::Stack,
+    list_steps: crate::scroll::Steps,
+    zoom_steps: crate::scroll::Steps,
     dirty: bool,
     saver: Option<Task<()>>,
+    dialog_open: bool,
+    blur_task: Option<Task<()>>,
     focus: FocusHandle,
     win: Win,
     st: setui::SetState,
+    update: updater::State,
     emenu: Option<emenu::EMenu>,
     rsz: Option<(usize, (i32, i32), (i32, i32, i32, i32))>,
     ctl_open: bool,
@@ -152,8 +163,11 @@ fn bind_keys(cx: &mut App, p: &Prefs) {
     editor::bind_keys(cx);
     let s = Some("Shell");
     cx.bind_keys([
+        KeyBinding::new("secondary-o", OpenMarkdown, s),
         KeyBinding::new("secondary-=", ZoomIn, s),
         KeyBinding::new("secondary-shift-=", ZoomIn, s),
+        #[cfg(target_os = "windows")]
+        KeyBinding::new("secondary-+", ZoomIn, s),
         KeyBinding::new("secondary--", ZoomOut, s),
         KeyBinding::new("secondary-0", ZoomReset, s),
         KeyBinding::new("escape", Escape, s),
@@ -200,9 +214,18 @@ impl Shell {
                 cx.notify();
             }
         }).detach();
-        #[cfg(target_os = "macos")]
-        cx.observe_window_activation(window, |this, window, _| {
+        cx.observe_window_activation(window, |this, window, cx| {
+            #[cfg(target_os = "macos")]
             this.win.set_topmost(this.prefs.pinned || window.is_window_active());
+            this.blur_task = None;
+            if !window.is_window_active() { this.stack.dismiss(); cx.notify(); }
+            if window.is_window_active() || !this.can_auto_hide() { return; }
+            this.blur_task = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(180)).await;
+                let _ = this.update_in(cx, |s, w, cx| {
+                    if !w.is_window_active() && s.can_auto_hide() { s.hide(w, cx); }
+                });
+            }));
         }).detach();
         locale::set(prefs.language);
         let th = AppTheme::new(&prefs);
@@ -211,23 +234,24 @@ impl Shell {
         if notes.is_empty() {
             let mut n = Note::new(store::new_id(), 0, ui::WELCOME.get().to_string(), store::now_ft());
             n.opened = store::now_ft();
-            let _ = store::save(&dir, &n);
+            let _ = n.commit(&dir);
             notes.push(n);
         }
         let seen = |n: &Note| n.seen();
         let cur = store::read_state(&dir).filter(|id| notes.iter().any(|n| &n.id == id))
             .unwrap_or_else(|| notes.iter().max_by_key(|n| seen(n)).map(|n| n.id.clone()).unwrap_or_default());
+        if let Some(n) = notes.iter_mut().find(|n| n.id == cur) { n.opened = store::now_ft(); }
         let raw = !prefs.simple_editor;
         let body = cx.new(|cx| { let mut e = Editor::new(false, th, cx); e.pad = 39.; e.pad_top = 35.5; e.raw = raw; e });
         let focus = cx.focus_handle();
         let mut me = Shell {
             prefs, th, dir, notes, cur, mode: Mode::Note, back: Mode::Note,
             body: body.clone(),
-            search: body.clone(), findbox: body.clone(), hexes: Vec::new(),
+            alternatives: Default::default(), search: body.clone(), findbox: body.clone(), hexes: Vec::new(),
             find_open: false, palette: false, pal_id: String::new(), pal_at: (0., 0.), pal_t: Ease::at(0.), pal_sc: [Ease::at(1.); MAX_CARDS], pal_hover: None, pal_prev: false, sel: 0, page: 0, capture: None,
-            toast: None, toast_gen: 0, deleted: None, dirty: false, saver: None, focus,
+            toast: None, toast_gen: 0, deleted: None, stack: Default::default(), list_steps: Default::default(), zoom_steps: Default::default(), dirty: false, saver: None, dialog_open: false, blur_task: None, focus,
             win: Win::of(window).unwrap_or_default(),
-            st: setui::SetState::new(), emenu: None, rsz: None,
+            st: setui::SetState::new(), update: updater::State::default(), emenu: None, rsz: None,
             ctl_open: false, hover_plus: false, tab_hover: false, ctl_last: Vec::new(), ctl_prev: Vec::new(), hover_ctl: None, list_start: 0, edit_h: 560.,
             mo: Motion::new(560.),
         };
@@ -237,15 +261,18 @@ impl Shell {
         for _ in 0..(2 + MAX_CARDS) { let e = single_input(&mut me, "rrggbb", window, cx); me.hexes.push(e); }
         // events
         cx.subscribe_in(&me.body, window, |this, _, ev: &EditorEvent, window, cx| match ev {
+            EditorEvent::OpenMarkdown(path) => this.open_file(path, window, cx),
             EditorEvent::Changed => this.schedule_save(window, cx),
             EditorEvent::Cancel => this.escape(window, cx),
             EditorEvent::UndoEmpty => this.undo_delete(window, cx),
             _ => {}
         }).detach();
         cx.subscribe_in(&me.search, window, |this, _, ev: &EditorEvent, window, cx| match ev {
-            EditorEvent::Changed => { this.sel = 0; this.list_start = 0; this.retarget(false, 0, window, cx); cx.notify(); }
-            EditorEvent::Submit => this.submit_search(window, cx),
+            EditorEvent::Changed => { this.stack.navigating = false; this.update_search(cx); this.sel = 0; this.list_start = 0; this.retarget(false, 0, window, cx); cx.notify(); }
+            EditorEvent::OpenMarkdown(path) => this.open_file(path, window, cx),
+            EditorEvent::Submit { .. } => this.submit_search(window, cx),
             EditorEvent::Nav(d) => {
+                this.stack.navigating = true;
                 let n = this.shown(cx).len() as i32;
                 if n > 0 { this.sel = (this.sel as i32 - d).clamp(0, n - 1) as usize; }
                 this.retarget(false, 0, window, cx);
@@ -256,9 +283,10 @@ impl Shell {
         cx.subscribe_in(&me.findbox, window, |this, e, ev: &EditorEvent, window, cx| match ev {
             EditorEvent::Changed => {
                 let q = e.read(cx).text();
-                this.body.update(cx, |b, cx| { b.find = q; b.goto_start(); b.find_step(false, window, cx); });
+                this.body.update(cx, |b, cx| b.set_find(q, window, cx));
             }
-            EditorEvent::Submit | EditorEvent::Nav(1) => this.body.update(cx, |b, cx| b.find_step(false, window, cx)),
+            EditorEvent::Submit { backwards } => this.body.update(cx, |b, cx| b.find_step(*backwards, window, cx)),
+            EditorEvent::Nav(1) => this.body.update(cx, |b, cx| b.find_step(false, window, cx)),
             EditorEvent::Nav(_) => this.body.update(cx, |b, cx| b.find_step(true, window, cx)),
             EditorEvent::Cancel => this.escape(window, cx),
             _ => {}
@@ -267,7 +295,7 @@ impl Shell {
             let e = me.hexes[i].clone();
             cx.subscribe_in(&e, window, move |this, e, ev: &EditorEvent, window, cx| match ev {
                 EditorEvent::Changed => { let t = e.read(cx).text(); this.hex_changed(i, &t, window, cx); }
-                EditorEvent::Cancel | EditorEvent::Submit => this.escape(window, cx),
+                EditorEvent::Cancel | EditorEvent::Submit { .. } => this.escape(window, cx),
                 _ => {}
             }).detach();
         }
@@ -300,55 +328,161 @@ impl Shell {
         v
     }
 
+    fn update_search(&mut self, cx: &App) {
+        let q = self.search.read(cx).text().trim().to_lowercase();
+        self.alternatives = crate::search::filtered(self.notes.iter().filter(|n| self.stack.includes(n)), &q);
+    }
+
     /// indices of the notes the search shows
     fn shown(&self, cx: &App) -> Vec<usize> {
         let q = self.search.read(cx).text().trim().to_lowercase();
-        self.order().into_iter().filter(|&i| q.is_empty() || self.notes[i].lower.contains(&q)).collect()
+        self.order().into_iter().filter(|&i| self.stack.includes(&self.notes[i])).filter(|&i| q.is_empty() || self.alternatives.contains_key(&self.notes[i].id) || self.notes[i].lower.contains(&q)).collect()
     }
 
-    fn load_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.idx(&self.cur).map(|i| self.notes[i].text.clone()).unwrap_or_default();
-        let dir = self.dir.clone();
-        self.body.update(cx, |b, _| { b.set_markdown(&text, dir); b.find.clear(); });
-        let _ = window;
+    fn can_auto_hide(&self) -> bool {
+        self.prefs.auto_hide && !self.prefs.pinned && self.mode != Mode::Settings
+            && !self.dialog_open && !self.mo.dragging() && self.rsz.is_none()
+            && self.win.visible() && !self.mo.hiding
     }
 
-    fn save_now(&mut self, cx: &mut Context<Self>) {
-        if !self.dirty { return; }
-        self.dirty = false;
-        let text = self.body.read(cx).markdown();
+    fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open { return; }
+        self.dialog_open = true;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true, directories: false, multiple: false, prompt: Some(ui::OPEN_MD.get().into()),
+            extensions: Some(vec!["md".into(), "markdown".into()]),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |s, _| s.dialog_open = false);
+            if let Ok(Ok(Some(paths))) = result {
+                if let Some(path) = paths.first() {
+                    let _ = this.update_in(cx, |s, w, cx| s.open_file(path, w, cx));
+                }
+            }
+        }).detach();
+    }
+
+    pub fn open_file(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_now(window, cx) { return; }
+        let Ok(mut note) = store::open_markdown(&self.dir, path) else {
+            self.show_toast(ui::OPEN_FAILED.get(), window, cx);
+            return;
+        };
+        let existing = self.notes.iter().position(|n| match &note.external {
+            Some(path) => n.external.as_ref() == Some(path),
+            None => n.id == note.id,
+        });
+        if let Some(i) = existing { note.id = self.notes[i].id.clone(); }
+        let id = note.id.clone();
+        if let Some(i) = existing { self.notes[i] = note; } else { self.notes.push(note); }
+        self.capture = None;
+        self.emenu = None;
+        self.open_note(&id, window, cx);
+    }
+
+    fn load_current(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.idx(&self.cur) else { return };
+        let n = &self.notes[i];
+        let path = n.path(&self.dir);
+        let raw = n.external.is_some() || !self.prefs.simple_editor;
+        self.body.update(cx, |b, cx| { b.open_note(path, &n.text, raw); cx.notify(); });
+    }
+
+    fn commit_note(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let n = &mut self.notes[i];
-        n.set_text(text);
-        n.mtime = store::now_ft();
-        if n.is_empty() { store::delete(&self.dir, n); } else { let _ = store::save(&self.dir, n); }
+        let old = n.id.clone();
+        match n.commit(&self.dir) {
+            Ok(false) => true,
+            Ok(true) => {
+                if self.cur == old {
+                    self.cur = n.id.clone();
+                    if let Some(anim) = self.mo.anims.remove(&old) { self.mo.anims.insert(self.cur.clone(), anim); }
+                }
+                self.show_toast(ui::CONFLICT.get(), window, cx);
+                true
+            }
+            Err(_) => {
+                self.show_toast(ui::SAVE_FAILED.get(), window, cx);
+                false
+            }
+        }
+    }
+
+    fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.dirty { return true; }
+        let Some(i) = self.idx(&self.cur) else { return false };
+        self.notes[i].set_text(self.body.read(cx).markdown());
+        self.notes[i].mtime = store::now_ft();
+        self.dirty = !self.commit_note(i, window, cx);
+        if !self.dirty {
+            let n = &self.notes[i];
+            self.body.update(cx, |b, _| b.sessions.saved(n.path(&self.dir), &n.text));
+        }
+        !self.dirty
+    }
+
+    fn refresh_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty || self.mode != Mode::Note || self.find_open { return; }
+        let Some(i) = self.idx(&self.cur) else { return };
+        let n = &self.notes[i];
+        if !n.persisted() || n.current(&self.dir) { return; }
+        if let Ok(mut updated) = store::open_markdown(&self.dir, &n.path(&self.dir)) {
+            updated.id = n.id.clone();
+            updated.opened = n.opened;
+            self.notes[i] = updated;
+            self.load_current(window, cx);
+        }
+    }
+
+    // A stack visit is a refresh point for folders managed by a sync provider.
+    fn refresh_notes(&mut self) {
+        let mut entries = store::load(&self.dir);
+        let opened: std::collections::HashMap<_, _> = self.notes.iter()
+            .map(|n| (n.id.as_str(), n.opened)).collect();
+        for n in &mut entries { n.opened = opened.get(n.id.as_str()).copied().unwrap_or(0); }
+        for n in self.notes.drain(..) {
+            if let Some(path) = &n.external {
+                if let Ok(mut updated) = store::open_markdown(&self.dir, path) {
+                    updated.id = n.id;
+                    updated.opened = n.opened;
+                    entries.push(updated);
+                } else { entries.push(n); }
+            } else if !n.persisted() && !entries.iter().any(|x| x.id == n.id) {
+                entries.push(n);
+            }
+        }
+        if entries.is_empty() { entries.push(Note::new(store::new_id(), 0, String::new(), store::now_ft())); }
+        self.notes = entries;
+        if self.idx(&self.cur).is_none() { self.cur = self.notes[self.order()[0]].id.clone(); }
     }
 
     fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dirty = true;
         self.saver = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
-            let _ = this.update(cx, |s, cx| s.save_now(cx));
+            let _ = this.update_in(cx, |s, w, cx| s.save_now(w, cx));
         }));
         cx.notify();
     }
 
     fn drop_empty(&mut self, keep: &str) {
-        let dir = self.dir.clone();
-        self.notes.retain(|n| {
-            let drop = n.is_empty() && n.id != keep;
-            if drop { store::delete(&dir, n); }
-            !drop
-        });
+        self.notes.retain(|n| n.persisted() || !n.is_empty() || n.id == keep);
     }
 
     fn open_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_now(cx);
-        if id != self.cur { let leaving = self.cur.clone(); self.cur = id.to_string(); self.drop_empty(&self.cur.clone()); let _ = leaving; }
+        if !self.save_now(window, cx) { return; }
+        if self.mode == Mode::List {
+            // Keep the selected folder's position and discard the rest of the stack.
+            self.mo.anims.retain(|card_id, _| card_id == id);
+            self.mo.swap_out = None;
+        }
+        if id != self.cur { self.cur = id.to_string(); self.drop_empty(id); }
         let now = store::now_ft();
         if let Some(i) = self.idx(id) { self.notes[i].opened = now; }
-        store::write_state(&self.dir, id);
+        if self.idx(id).is_some_and(|i| self.notes[i].external.is_none()) { store::write_state(&self.dir, id); }
         self.deleted = None;
+        self.stack.dismiss();
         self.mode = Mode::Note;
         self.find_open = false;
         self.palette = false;
@@ -358,8 +492,27 @@ impl Shell {
         cx.notify();
     }
 
+    fn previous_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Note || !self.save_now(window, cx) { return; }
+        let Some(i) = self.notes.iter().enumerate().filter(|(_, n)| n.id != self.cur)
+            .max_by_key(|(_, n)| (n.opened, n.mtime)).map(|(i, _)| i) else { return };
+        let outgoing = self.cur.clone();
+        let incoming = self.notes[i].id.clone();
+        if self.notes[i].persisted() && !self.notes[i].current(&self.dir) {
+            let path = self.notes[i].path(&self.dir);
+            let Ok(mut updated) = store::open_markdown(&self.dir, &path) else {
+                self.show_toast(ui::REFRESH.get(), window, cx);
+                return;
+            };
+            updated.id = incoming.clone();
+            self.notes[i] = updated;
+        }
+        self.open_note(&incoming, window, cx);
+        self.swap_cards(&outgoing, &incoming);
+    }
+
     fn new_note(&mut self, title: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_now(cx);
+        if !self.save_now(window, cx) { return; }
         let outgoing = (self.mode == Mode::Note).then(|| self.cur.clone());
         let mut n = Note::new(store::new_id(), 0, if title.is_empty() { String::new() } else { format!("{title}\n") }, store::now_ft());
         n.opened = store::now_ft();
@@ -371,13 +524,20 @@ impl Shell {
     }
 
     fn delete_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_now(cx);
+        if !self.save_now(window, cx) { return; }
         let Some(i) = self.idx(id) else { return };
-        let n = self.notes.remove(i);
-        if n.is_empty() { store::delete(&self.dir, &n); } else {
-            settings::trash(&self.dir, &n.id);
-            self.deleted = Some(n);
+        if self.notes[i].external.is_none() && !self.notes[i].current(&self.dir) {
+            self.show_toast(ui::REFRESH.get(), window, cx);
+            return;
         }
+        let n = &self.notes[i];
+        if n.external.is_none() && n.persisted() {
+            match collection::archive(&self.dir, n) {
+                Ok(entry) => self.deleted = Some(entry),
+                Err(_) => { self.show_toast(ui::TRASH_ERROR.get(), window, cx); return; }
+            }
+        }
+        self.notes.remove(i);
         if self.notes.is_empty() {
             let mut e = Note::new(store::new_id(), 0, String::new(), store::now_ft());
             e.opened = store::now_ft();
@@ -390,14 +550,17 @@ impl Shell {
         }
         if self.mode == Mode::List {
             self.palette = false;
+            self.update_search(cx);
             self.refresh_search_placeholder(cx);
             self.retarget(false, 0, window, cx);
+            self.focus_main(window, cx);
         } else {
             self.enter_list(window, cx);
         }
     }
 
     fn delete_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stack.busy() { return; }
         let id = match self.mode {
             Mode::Settings => return,
             Mode::List => match self.shown(cx).get(self.sel) { Some(&i) => self.notes[i].id.clone(), None => return },
@@ -408,21 +571,28 @@ impl Shell {
     }
 
     fn undo_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut n) = self.deleted.take() else { return };
-        self.notes.retain(|x| !x.is_empty());
-        n.opened = store::now_ft();
-        let _ = store::save(&self.dir, &n);
-        let id = n.id.clone();
-        self.notes.push(n);
+        if let Some(item) = self.deleted.clone() { self.restore_card(&item, window, cx); }
+    }
+
+    fn restore_card(&mut self, item: &collection::Deleted, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_now(window, cx) { return; }
+        let Ok(n) = item.restore(&self.dir) else {
+            self.show_toast(ui::TRASH_ERROR.get(), window, cx);
+            return;
+        };
         self.toast = None;
-        self.cur = id.clone();
-        self.open_note(&id, window, cx);
-        self.enter_list(window, cx);
         self.deleted = None;
+        self.stack.reset_filters();
+        self.drop_empty(&n.id);
+        self.cur = n.id.clone();
+        store::write_state(&self.dir, &self.cur);
+        self.enter_list(window, cx);
+        self.load_current(window, cx);
     }
 
     fn show_toast(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.toast = Some(text.to_string().into());
+        cx.notify();
         self.toast_gen += 1;
         let gen = self.toast_gen;
         cx.spawn_in(window, async move |this, cx| {
@@ -443,12 +613,24 @@ impl Shell {
     }
 
     fn enter_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_now(cx);
+        if !self.save_now(window, cx) { return; }
+        self.refresh_notes();
         self.mode = Mode::List;
+        self.stack.dismiss();
+        self.list_steps = Default::default();
+        self.stack.navigating = false;
+        let mut favorites = collection::favorites(&self.dir);
+        for n in &self.notes {
+            if n.external.is_some() && self.stack.favorites.contains(&n.id) {
+                favorites.insert(n.id.clone());
+            }
+        }
+        self.stack.favorites = favorites;
         self.palette = false;
         self.find_open = false;
         self.capture = None;
         self.sel = 0;
+        self.alternatives.clear();
         self.search.update(cx, |s, _| s.set_markdown("", PathBuf::new()));
         self.refresh_search_placeholder(cx);
         self.retarget(true, 0, window, cx);
@@ -465,9 +647,10 @@ impl Shell {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == Mode::Settings { return self.escape(window, cx); }
-        self.save_now(cx);
+        if !self.save_now(window, cx) { return; }
         self.back = self.mode;
         self.ctl_open = true;
+        self.stack.dismiss();
         self.mode = Mode::Settings;
         self.palette = false;
         self.capture = None;
@@ -478,6 +661,7 @@ impl Shell {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stack.dismiss() { return cx.notify(); }
         if self.capture.is_some() { self.capture = None; return cx.notify(); }
         if self.emenu.is_some() { self.emenu = None; return cx.notify(); }
         if self.palette { self.palette = false; return cx.notify(); }
@@ -504,6 +688,14 @@ impl Shell {
 
     fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != Mode::Note { return; }
+        if !self.find_open {
+            let selected = self.body.update(cx, |b, _| b.begin_find());
+            if let Some(text) = selected {
+                self.findbox.update(cx, |f, _| f.set_markdown(&text, PathBuf::new()));
+            }
+            let query = self.findbox.read(cx).text();
+            self.body.update(cx, |b, cx| b.set_find(query, window, cx));
+        }
         self.find_open = true;
         self.palette = false;
         self.findbox.update(cx, |f, cx| { f.request_focus(cx); f.select_all_text(window, cx); });
@@ -514,7 +706,7 @@ impl Shell {
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find_open = false;
-        self.body.update(cx, |b, cx| { b.find.clear(); b.request_focus(cx); });
+        self.body.update(cx, |b, cx| { b.end_find(); b.request_focus(cx); });
         self.retarget(false, 0, window, cx);
         cx.notify();
     }
@@ -541,10 +733,9 @@ impl Shell {
         self.search.update(cx, |e, _| e.placeholder = ph[0].to_string().into());
         self.findbox.update(cx, |e, _| e.placeholder = ph[1].to_string().into());
         // Markdown or Simple: the note is reopened in the other editor
-        let raw = !self.prefs.simple_editor;
+        let raw = !self.prefs.simple_editor || self.idx(&self.cur).is_some_and(|i| self.notes[i].external.is_some());
         if self.body.read(cx).raw != raw {
-            self.save_now(cx);
-            self.body.update(cx, |b, _| b.raw = raw);
+            if !self.save_now(window, cx) { return; }
             self.load_current(window, cx);
         }
         cx.notify();
@@ -575,25 +766,39 @@ impl Shell {
         self.apply_prefs(window, cx);
     }
 
-    fn move_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(ui::MOVE_NOTES.get().into()), extensions: None });
+    fn choose_folder(&mut self, move_files: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = if move_files { ui::MOVE_NOTES } else { ui::SWITCH_NOTES };
+        if self.dialog_open { return; }
+        self.dialog_open = true;
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(prompt.get().into()), extensions: None });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let result = rx.await;
+            let _ = this.update(cx, |s, _| s.dialog_open = false);
+            let Ok(Ok(Some(paths))) = result else { return };
             let Some(to) = paths.into_iter().next() else { return };
             let _ = this.update_in(cx, |s, window, cx| {
-                s.save_now(cx);
+                if !s.save_now(window, cx) { return; }
                 let from = s.dir.clone();
                 let target = to.clone();
-                match store::move_notes(&from, &to, move || settings::set_notes_dir(&target)) {
+                let result = if move_files {
+                    store::move_notes(&from, &to, move || settings::set_notes_dir(&target)).map(|_| ())
+                } else {
+                    std::fs::read_dir(&to).and_then(|_| settings::set_notes_dir(&to))
+                };
+                match result {
                     Ok(_) => {
+                        s.deleted = None;
                         s.dir = settings::notes_dir();
+                        s.stack = Default::default();
+                        s.stack.favorites = collection::favorites(&s.dir);
                         s.notes = store::load(&s.dir);
                         if s.notes.is_empty() { let n = Note::new(store::new_id(), 0, String::new(), store::now_ft()); s.notes.push(n); }
                         if s.idx(&s.cur).is_none() { s.cur = s.notes[s.order()[0]].id.clone(); }
                         s.load_current(window, cx);
+                        s.update_search(cx);
                         cx.notify();
                     }
-                    Err(_) => s.show_toast(ui::MOVE_FAILED.get(), window, cx),
+                    Err(_) => s.show_toast(if move_files { ui::MOVE_FAILED.get() } else { ui::SWITCH_FAILED.get() }, window, cx),
                 }
             });
         }).detach();
@@ -601,20 +806,91 @@ impl Shell {
 
     pub fn command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
+            Cmd::Open(path) => { self.appear(window, cx); self.open_file(&path, window, cx); }
             Cmd::Show => self.appear(window, cx),
             Cmd::Toggle => {
                 self.toggle_window(window, cx);
             }
             Cmd::NewNote => { self.appear(window, cx); self.new_note("", window, cx); }
             Cmd::OpenFolder => { system::open_folder(&self.dir); }
-            Cmd::Quit => self.quit(cx),
+            Cmd::Quit => self.quit(window, cx),
         }
     }
 
-    fn quit(&mut self, cx: &mut Context<Self>) {
-        self.save_now(cx);
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_now(window, cx) { return; }
         system::remove_tray();
         cx.quit();
+    }
+
+    fn update_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.update {
+            updater::State::Checking => return,
+            #[cfg(any(target_os = "macos", windows))]
+            updater::State::Downloading => return,
+            updater::State::Available(update) => {
+                #[cfg(any(target_os = "macos", windows))]
+                if update.can_install() {
+                    self.install_update(update.clone(), window, cx);
+                    return;
+                }
+                cx.open_url(&update.download_url().unwrap_or_else(|| update.release_url()));
+                return;
+            }
+            updater::State::Idle => {}
+        }
+        self.update = updater::State::Checking;
+        let task = cx.background_spawn(async { updater::check() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(Some(update)) => {
+                    shell.update = updater::State::Available(update);
+                    cx.notify();
+                }
+                result => {
+                    shell.update = updater::State::Idle;
+                    let message = if let Err(error) = result {
+                        dbg_log(&format!("Update check failed: {error}"));
+                        ui::UPDATE_CHECK_FAILED
+                    } else {
+                        ui::UPDATE_CURRENT
+                    };
+                    shell.show_toast(message.get(), window, cx);
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn install_update(&mut self, update: updater::Update, window: &mut Window, cx: &mut Context<Self>) {
+        self.update = updater::State::Downloading;
+        let task = cx.background_spawn(async move {
+            let result = updater::download_installer(&update);
+            (update, result)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (update, result) = task.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.update = updater::State::Available(update);
+                let launched = result.and_then(|(dir, installer)| {
+                    if !shell.save_now(window, cx) { return Err("Cannot save note".into()); }
+                    updater::open_installer(&installer)?;
+                    let _ = dir.keep();
+                    Ok(())
+                });
+                if let Err(error) = launched {
+                    dbg_log(&format!("Update installer failed: {error}"));
+                    shell.show_toast(ui::UPDATE_INSTALL_FAILED.get(), window, cx);
+                } else if cfg!(target_os = "macos") {
+                    shell.quit(window, cx);
+                } else {
+                    shell.show_toast(ui::UPDATE_INSTALLER_OPENED.get(), window, cx);
+                }
+            });
+        }).detach();
+        cx.notify();
     }
 
     /// starts sizing from one edge: the window follows the pointer until the button goes up
@@ -643,6 +919,7 @@ impl Shell {
 
     /// List shortcuts when the search box isn't handling the key.
     fn list_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.stack_key(ev, window, cx) { return true; }
         let m = &ev.keystroke.modifiers;
         if m.control || m.alt || m.shift || m.platform || self.palette { return false; }
         let n = self.shown(cx).len();
@@ -715,6 +992,7 @@ struct Item {
     info: String,
     ctx: String,
     ctx_hl: Option<(usize, usize)>,
+    query: String,
     count: String,
     text: String,
     front: bool,
@@ -732,7 +1010,6 @@ struct Draw {
     controls: Vec<(Ctl, bool)>,
     ctl_prev: Vec<Ctl>,
     ctl_fade: f32,
-    query: String,
     pinned: bool,
     plus_sc: f32,
     cap_n: f32,
@@ -748,11 +1025,10 @@ struct Draw {
     previews: Rc<std::cell::RefCell<std::collections::HashMap<String, crate::editor::Preview>>>,
 }
 
-/// height of the palette's box in the stack: the colour row (44) and the delete row (36)
-const PAL_LIST_H: f32 = 80.;
+const PAL_LIST_H: f32 = 116.;
 
 #[derive(Clone)]
-struct PalDraw { x0: f32, y0: f32, pw: f32, ph: f32, t: f32, chosen: usize, cols: Vec<u32>, sc: Vec<f32>, listing: bool, del_hover: bool }
+struct PalDraw { x0: f32, y0: f32, pw: f32, ph: f32, t: f32, chosen: usize, cols: Vec<u32>, sc: Vec<f32>, listing: bool, favorite: bool, external: bool, hover: Option<usize> }
 
 fn paint_palette(pd: &PalDraw, th: &AppTheme, window: &mut Window, cx: &mut App) {
     let t = pd.t.clamp(0., 1.);
@@ -786,14 +1062,18 @@ fn paint_palette(pd: &PalDraw, th: &AppTheme, window: &mut Window, cx: &mut App)
         ln.move_to(point(px(x0 + 12.), px(y)));
         ln.line_to(point(px(x0 + pd.pw - 12.), px(y)));
         if let Ok(p) = ln.build() { window.paint_path(p, sep); }
-        if pd.del_hover {
-            let b = Bounds::new(point(px(x0 + 5.), px(y + 4.)), size(px(pd.pw - 10.), px(pd.ph - 44. - 8.)));
+        if let Some(row @ (99 | 100)) = pd.hover {
+            let b = Bounds::new(point(px(x0 + 5.), px(y + 4. + 36. * (row - 99) as f32)), size(px(pd.pw - 10.), px(28.)));
             window.paint_quad(fill(b, al(ink, 0.09 * t)).corner_radii(px(8.)));
         }
         // the row is 4px from the line and 4px from the bottom edge; its content sits in the middle
-        let cy = y + (pd.ph - 44.) / 2.;
+        let cy = y + 18.;
+        let label = if pd.favorite { ui::REMOVE_FAV } else { ui::ADD_FAV };
+        text(window, cx, if pd.favorite { "★" } else { "☆" }, point(px(x0 + 15.), px(cy - 11.)), 16., FontWeight::NORMAL, al(ink, t), 19.);
+        text(window, cx, label.get(), point(px(x0 + 39.), px(cy - 9.)), 13., FontWeight::NORMAL, al(ink, t), pd.pw - 49.);
+        let cy = cy + 36.;
         glyph(window, TRASH, x0 + 22., cy, 16., 1.4, al(ink, t), false);
-        text(window, cx, ui::DELETE_NOTE.get(), point(px(x0 + 39.), px(cy - 13. * 0.7)), 13., FontWeight::NORMAL, al(ink, t), pd.pw - 49.);
+        text(window, cx, if pd.external { ui::CLOSE_FILE.get() } else { ui::DELETE_NOTE.get() }, point(px(x0 + 39.), px(cy - 13. * 0.7)), 13., FontWeight::NORMAL, al(ink, t), pd.pw - 49.);
     }
 }
 
@@ -898,7 +1178,7 @@ fn paint_all(d: &Draw, window: &mut Window, cx: &mut App) {
                         window.paint_quad(fill(Bounds::new(a, size(px(bx - x2 - 10.), px(T - 9.))), al(c(th.ink), 0.07 * d.tab_hl * o)).corner_radii(px(9.)));
                     }
                     let at = pf.pt(tx, 7.);
-                    if d.mode == Mode::List { mark(window, th, &p, &it.title, (tx, 7.), 14.5 * v.sc, FontWeight::SEMIBOLD, &d.query, None, o, (bx - 6. - tx) * v.sc); }
+                    if d.mode == Mode::List { mark(window, th, &p, &it.title, (tx, 7.), 14.5 * v.sc, FontWeight::SEMIBOLD, &it.query, None, o, (bx - 6. - tx) * v.sc); }
                     text(window, cx, &it.title, at, 14.5 * v.sc, FontWeight::SEMIBOLD, al(c(th.ink), o), (bx - 6. - tx) * v.sc);
                     if it.front && it.dark_w > 0. {
                         let at = p.pt(bx + it.dark_w / 2., T / 2.);
@@ -912,7 +1192,7 @@ fn paint_all(d: &Draw, window: &mut Window, cx: &mut App) {
                     if !it.ctx.is_empty() {
                         let at = pf.pt(bx + 40., T + 9.);
                         let max = (d.w - PAD - iw - 16. - bx - 40.) * v.sc;
-                        mark(window, th, &p, &it.ctx, (bx + 40., T + 9.), 12.5 * v.sc, FontWeight::NORMAL, &d.query, it.ctx_hl, o, max);
+                        mark(window, th, &p, &it.ctx, (bx + 40., T + 9.), 12.5 * v.sc, FontWeight::NORMAL, &it.query, it.ctx_hl, o, max);
                         text(window, cx, &it.ctx, at, 12.5 * v.sc, FontWeight::NORMAL, al(c(th.ink2), o), max);
                     }
                 }
@@ -1035,12 +1315,15 @@ impl Shell {
             let a = self.mo.anims[&id];
             let kind = if id == SEARCH { 1 } else if id == SETTINGS { 2 } else { 0 };
             let color = if kind == 0 { self.mo.colors.get(&id).map_or_else(|| self.th.paper(), |c| motion::join(*c)) } else { th.paper() };
-            let mut it = Item { kind, id: id.clone(), v: a.cur, color, title: String::new(), info: String::new(), ctx: String::new(), ctx_hl: None, count: String::new(), text: String::new(), front: false, editor: false, dark_w: 0. };
+            let mut it = Item { kind, id: id.clone(), v: a.cur, color, title: String::new(), info: String::new(), ctx: String::new(), ctx_hl: None, query: String::new(), count: String::new(), text: String::new(), front: false, editor: false, dark_w: 0. };
             match kind {
                 1 => {
                     let m = self.mo.list_len;
                     it.count = if nshown > m { format!("{}–{}/{}", self.list_start + 1, self.list_start + m, nshown) } else if q.is_empty() { total.to_string() } else { format!("{nshown}/{total}") };
+                    if self.stack.filtered() { it.count = format!("• {nshown}/{total}"); }
+                    it.count.push_str("  ▾");
                     it.dark_w = DARK_SEARCH;
+                    if listing && nshown == 0 && q.is_empty() { it.text = ui::NO_CARDS.get().into(); }
                     // nothing found: say so, and that Enter makes a note of the query
                     if listing && nshown == 0 && !q.is_empty() {
                         it.text = ui::NO_RESULTS.get().replace("{query}", self.search.read(cx).text().trim());
@@ -1056,11 +1339,14 @@ impl Shell {
                     } else { String::new() };
                     it.title = if id == self.cur && self.mode == Mode::Note && !self.mo.running { if live.trim().is_empty() { ui::UNTITLED.get().to_string() } else { live.trim().to_string() } }
                         else if n.title().is_empty() { ui::UNTITLED.get().to_string() } else { plain(n.title()) };
+                    if listing && self.stack.favorites.contains(&id) { it.title.insert_str(0, "★ "); }
                     it.text = if id == self.cur && !self.mo.running && self.dirty { self.body.read(cx).markdown() } else { n.text.clone() };
                     it.info = format!("{} · {}", when(n.mtime), words(n.words()));
-                    if !q.is_empty() {
+                    if listing && !q.is_empty() {
+                        it.query = self.alternatives.get(&id).unwrap_or(&q).clone();
+                        let q = it.query.as_str();
                         let flat = n.body_flat();
-                        if let Some(p) = flat.to_lowercase().find(&q) {
+                        if let Some(p) = flat.to_lowercase().find(q) {
                             if flat.is_char_boundary(p) {
                                 let start = flat[..p].char_indices().rev().nth(27).map(|(p, _)| p).unwrap_or(0);
                                 let pre = if start > 0 { "…" } else { "" };
@@ -1121,7 +1407,7 @@ impl Shell {
         let listing_now = self.mode == Mode::List;
         let pal_n = self.prefs.ncards;
         let pal_w = pal_n as f32 * 32. + (pal_n as f32 - 1.) * 4. + 12.;
-        let (pw, ph) = if listing_now { (pal_w.max(184.), PAL_LIST_H) } else { (pal_w, 44.) };
+        let (pw, ph) = if listing_now { (pal_w.max(220.), PAL_LIST_H) } else { (pal_w, 44.) };
         let dot_k = ctls.iter().position(|c| *c == Ctl::Dot);
         let pal_open = self.palette && (listing_now || (self.mode == Mode::Note && dot_k.is_some()));
         let pal_id = if listing_now { self.pal_id.clone() } else { self.cur.clone() };
@@ -1133,11 +1419,11 @@ impl Shell {
         let pal = if pal_open {
             let chosen = self.idx(&pal_id).map_or(0, |i| self.notes[i].color);
             Some(PalDraw { x0: 1. + pal_left, y0: 1. + pal_top, pw, ph, t: self.pal_t.v, chosen, cols: (0..pal_n).map(|i| self.th.note(i)).collect(),
-                sc: (0..pal_n).map(|i| self.pal_sc[i].v).collect(), listing: listing_now, del_hover: self.pal_hover == Some(100) })
+                sc: (0..pal_n).map(|i| self.pal_sc[i].v).collect(), listing: listing_now, favorite: self.stack.favorites.contains(&pal_id), external: self.idx(&pal_id).is_some_and(|i| self.notes[i].external.is_some()), hover: self.pal_hover })
         } else { None };
         let search_a = self.mo.anims.get(SEARCH).copied().unwrap_or_default();
         let draw = Draw {
-            th, w, mode: self.mode, find_open: self.find_open, find_label, items, controls, ctl_prev: self.ctl_prev.clone(), ctl_fade: self.mo.ctl_fade.v, query: if listing { q.clone() } else { String::new() }, pinned: self.prefs.pinned, plus_sc: self.mo.plus_sc.v, cap_n: self.mo.cap_n.v, ctl_a: self.mo.ctl_a.v, more_t: self.mo.more_t.v, dot_sc: self.mo.dot_sc.v, tab_hl: self.mo.tab_hl.v,
+            th, w, mode: self.mode, find_open: self.find_open, find_label, items, controls, ctl_prev: self.ctl_prev.clone(), ctl_fade: self.mo.ctl_fade.v, pinned: self.prefs.pinned, plus_sc: self.mo.plus_sc.v, cap_n: self.mo.cap_n.v, ctl_a: self.mo.ctl_a.v, more_t: self.mo.more_t.v, dot_sc: self.mo.dot_sc.v, tab_hl: self.mo.tab_hl.v,
             dot_color: self.note_color(), radii: (self.mo.rl.v, self.mo.rr.v, self.mo.rb.v), dir: self.dir.clone(),
             scale: self.prefs.scale as f32 / 100., previews: self.mo.previews.clone(), set: set.clone(),
         };
@@ -1147,10 +1433,18 @@ impl Shell {
             .size_full()
             .relative()
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| { if !s.focus.contains_focused(w, cx) { w.focus(&s.focus); } }))
-            .key_context("Shell")
+            .key_context(if self.capture.is_some() { "ShortcutCapture" } else { "Shell" })
             .track_focus(&self.focus)
             .text_color(c(th.ink))
             .font_family(crate::layout::BODY)
+            .capture_key_up(cx.listener(|s, ev: &KeyUpEvent, _, cx| {
+                if ev.keystroke.key == "space" && s.stack.preview {
+                    dbg_log("stack preview released");
+                    s.stack.preview = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(|s, ev: &KeyDownEvent, w, cx| {
                 let Some(i) = s.capture else {
                     if s.mode == Mode::Settings && s.settings_key(ev, w, cx) { cx.stop_propagation(); }
@@ -1171,24 +1465,32 @@ impl Shell {
                 s.apply_prefs(w, cx);
             }))
             .on_scroll_wheel(cx.listener(|s, ev: &ScrollWheelEvent, w, cx| {
-                let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
+                let delta = ev.delta.pixel_delta(px(20.));
+                if delta.x.abs() > delta.y.abs() { return; }
+                let dy = f32::from(delta.y);
                 if ev.modifiers.control {
                     // zoom is handled in the capture phase (see the canvas below)
                 } else if s.mode == Mode::Settings && dy != 0. {
                     let end = s.set_geom(w, f32::from(w.viewport_size().width) - 2.).1;
-                    s.scroll_settings(-dy * 2.5, end, cx);
+                    let precise = ev.delta.precise();
+                    s.scroll_settings(if precise { -dy } else { -dy * 2.5 }, end, cx);
+                    if precise { s.st.scroll = s.st.scroll_to; }
                     s.start_anim(w, cx);
-                } else if s.mode == Mode::List && dy != 0. {
-                    s.palette = false;
-                    s.retarget(false, if dy > 0. { -1 } else { 1 }, w, cx);
+                } else if s.mode == Mode::List && !s.stack.busy() {
+                    let steps = s.list_steps.take(dy, ev.delta.precise(), matches!(ev.touch_phase, TouchPhase::Started), std::time::Instant::now());
+                    if steps != 0 {
+                        s.palette = false;
+                        s.retarget(false, -steps, w, cx);
+                    }
                 }
             }))
+            .on_action(cx.listener(|s, _: &OpenMarkdown, w, cx| s.pick_file(w, cx)))
             .on_action(cx.listener(|s, _: &NewNote, w, cx| s.new_note("", w, cx)))
             .on_action(cx.listener(|s, _: &AllNotes, w, cx| s.toggle_list(w, cx)))
             .on_action(cx.listener(|s, _: &FindInNote, w, cx| s.open_find(w, cx)))
             .on_action(cx.listener(|s, _: &OpenSettings, w, cx| s.open_settings(w, cx)))
             .on_action(cx.listener(|s, _: &TogglePin, w, cx| s.pin(w, cx)))
-            .on_action(cx.listener(|s, _: &QuitApp, _, cx| s.quit(cx)))
+            .on_action(cx.listener(|s, _: &QuitApp, w, cx| s.quit(w, cx)))
             .on_action(cx.listener(|s, _: &NoteColor, w, cx| if s.mode == Mode::Note {
                 // the same way as the dot button: the drawer opens and the palette hangs under the dot
                 if s.palette { s.palette = false; s.sync_caps(w, cx); } else { s.ctl_open = true; s.press(Ctl::Dot, w, cx); }
@@ -1198,7 +1500,10 @@ impl Shell {
             .on_action(cx.listener(|s, _: &ZoomOut, w, cx| s.zoom(-10, w, cx)))
             .on_action(cx.listener(|s, _: &ZoomReset, w, cx| s.zoom(0, w, cx)))
             .on_action(cx.listener(|s, _: &Escape, w, cx| s.escape(w, cx)))
-            .on_action(cx.listener(|s, _: &NextPage, w, cx| if s.mode == Mode::Settings { s.turn_page(1, cx); s.focus_main(w, cx); }))
+            .on_action(cx.listener(|s, _: &NextPage, w, cx| {
+                if s.mode == Mode::Settings { s.turn_page(1, cx); s.focus_main(w, cx); }
+                else { s.previous_note(w, cx); }
+            }))
             .on_mouse_move(cx.listener(|s, ev: &MouseMoveEvent, w, cx| if s.rsz.is_some() { } else if s.st.thumb_drag.is_some() || s.st.pick_drag.is_some() { s.set_pointer(ev.position, false, w, cx); }))
             .on_mouse_up(MouseButton::Left, cx.listener(|s, ev: &MouseUpEvent, w, cx| {
                 if s.rsz.take().is_some() { s.update_docked(w, cx); }
@@ -1210,10 +1515,20 @@ impl Shell {
                 // Ctrl+wheel zooms everywhere, before the note's own scroll area can take the wheel
                 let m = me.clone();
                 window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, w, cx| {
-                    if phase != DispatchPhase::Capture || !ev.modifiers.control { return; }
+                    if phase != DispatchPhase::Capture { return; }
+                    if !ev.modifiers.control {
+                        let shell = m.read(cx);
+                        if shown_editor && !shell.palette && shell.emenu.is_none() {
+                            shell.body.clone().update(cx, |body, cx| body.wheel(ev, cx));
+                        }
+                        return;
+                    }
                     let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
                     cx.stop_propagation();
-                    if dy != 0. { m.update(cx, |s, cx| s.zoom(if dy > 0. { 10 } else { -10 }, w, cx)); }
+                    m.update(cx, |s, cx| {
+                        let steps = s.zoom_steps.take(dy, ev.delta.precise(), matches!(ev.touch_phase, TouchPhase::Started), std::time::Instant::now());
+                        if steps != 0 { s.zoom(10 * steps.clamp(-3, 3) as i32, w, cx); }
+                    });
                 });
                 if rsz_on {
                     // sizing goes on while the pointer is outside the window too: listen at window level
@@ -1280,8 +1595,19 @@ impl Shell {
                 self.search.update(cx, |e, _| e.scale = k);
                 let x0 = 1. + w / 2. + (tx + 23. - w / 2.) * sc;
                 if search_a.cur.o > 0.02 {
-                    root = root.child(div().absolute().left(px(x0)).top(px(st)).w(px((bx - 6. - tx - 23.) * sc)).h(px(T * sc)).opacity(search_a.cur.o.clamp(0., 1.).powi(4)).child(self.search.clone()));
+                    root = root.child(div().absolute().left(px(x0)).top(px(st)).w(px((bx - 6. - tx - 23.) * sc)).h(px(T * sc)).opacity(search_a.cur.o.clamp(0., 1.).powi(4))
+                        .capture_any_mouse_down(cx.listener(|s, _, _, _| s.stack.navigating = false))
+                        .child(self.search.clone()));
                 }
+                let count_x = 1. + w / 2. + (bx - w / 2.) * sc;
+                root = root.child(div().id("filters").absolute().left(px(count_x)).top(px(st))
+                    .w(px(DARK_SEARCH * sc)).h(px(T * sc)).cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                        cx.stop_propagation();
+                        s.palette = false;
+                        s.stack.menu = true;
+                        cx.notify();
+                    })));
                 let n_vis = self.mo.shown_ids.len();
                 let step = if n_vis > 1 {
                     let a0 = self.mo.anims.get(&self.mo.shown_ids[0]).map_or(0., |a| a.cur.y);
@@ -1294,7 +1620,7 @@ impl Shell {
                     let bh = if i == 0 { HF * a.cur.sc } else { step * a.cur.sc };
                     let pos = self.list_start + i;
                     root = root.child(self.folder_band(("band", pos), left, top, bw, bh)
-                        .on_hover(cx.listener(move |s, h: &bool, w, cx| if *h && s.sel != pos { s.sel = pos; s.retarget(false, 0, w, cx); }))
+                        .on_hover(cx.listener(move |s, h: &bool, w, cx| if *h && !s.stack.busy() && s.sel != pos { s.sel = pos; s.retarget(false, 0, w, cx); }))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, w, cx| {
                             let shown = s.shown(cx);
                             if let Some(&i) = shown.get(pos) { let id = s.notes[i].id.clone(); s.open_note(&id, w, cx); }
@@ -1352,15 +1678,23 @@ impl Shell {
                     .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, w, cx| {
                         let id = if s.mode == Mode::List { s.pal_id.clone() } else { s.cur.clone() };
                         if let Some(j) = s.idx(&id) {
+                            let old = s.notes[j].color;
                             s.notes[j].color = i;
-                            if !s.notes[j].is_empty() { let _ = store::save(&s.dir, &s.notes[j]); }
+                            if !s.notes[j].is_empty() && !s.commit_note(j, w, cx) { s.notes[j].color = old; }
                         }
                         s.palette = false;
+                        if s.mode == Mode::List { s.refilter(w, cx); }
                         s.sync_caps(w, cx);
                     })));
             }
             if listing_now {
-                boxd = boxd.child(div().id("pal-del").absolute().left(px(5.)).top(px(48.)).w(px(pw - 10.)).h(px(ph - 52.)).cursor_pointer()
+                boxd = boxd.child(div().id("pal-fav").absolute().left(px(5.)).top(px(44.)).w(px(pw - 10.)).h(px(36.)).cursor_pointer()
+                    .on_hover(cx.listener(|s, h: &bool, _, cx| { s.pal_hover = h.then_some(99); cx.notify(); }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| {
+                        s.palette = false;
+                        s.toggle_favorite(&s.pal_id.clone(), w, cx);
+                    })));
+                boxd = boxd.child(div().id("pal-del").absolute().left(px(5.)).top(px(80.)).w(px(pw - 10.)).h(px(36.)).cursor_pointer()
                     .on_hover(cx.listener(|s, h: &bool, _, cx| { let v = if *h { Some(100) } else { None }; if s.pal_hover != v { s.pal_hover = v; cx.notify(); } }))
                     .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| {
                         let id = s.pal_id.clone();
@@ -1399,6 +1733,9 @@ impl Shell {
         }
         if self.mode != Mode::Note { self.emenu = None; }
         if let Some(e) = self.emenu_el(window, cx) { root = root.child(e); }
+        if listing_now {
+            if let Some(panel) = self.stack_panel(w, vh, cx) { root = root.child(panel); }
+        }
         if let Some(t) = &self.toast {
             let has_undo = self.deleted.is_some() && self.mode != Mode::List;
             root = root.child(div().absolute().bottom(px(32.)).w_full().flex().justify_center().child(

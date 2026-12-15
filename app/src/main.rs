@@ -2,16 +2,22 @@
 
 mod editor;
 mod folder;
+mod folds;
 mod layout;
 #[path = "../../locale.rs"]
 mod locale;
 mod pictures;
 mod platform;
+mod scroll;
+mod search;
+mod sessions;
 mod settings;
+mod collection;
 mod shell;
 mod strings;
 mod system;
 mod theme;
+mod updater;
 
 use gpui::*;
 
@@ -39,13 +45,27 @@ fn main() {
         let text = format!("{info}\n{}\n\n", std::backtrace::Backtrace::force_capture());
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) { let _ = f.write_all(text.as_bytes()); }
     }));
-    if std::env::var_os("NOTEDD_MULTI").is_none() && !system::single_instance() { return; }
-    let background = std::env::args().any(|a| a == "--background");
-    let prefs = settings::load();
+    let paths: Vec<_> = std::env::args_os().skip(1).map(std::path::PathBuf::from)
+        .filter(|p| notedd_core::store::is_markdown(p))
+        .filter_map(|p| std::path::absolute(p).ok()).collect();
     let (tx, rx) = async_channel::unbounded();
-    Application::new().run(move |cx: &mut App| {
+    system::set_sender(tx.clone());
+    if std::env::var_os("NOTEDD_MULTI").is_none() && !system::single_instance(&paths) { return; }
+    let background = paths.is_empty() && std::env::args_os().any(|a| a == "--background");
+    for path in paths { let _ = tx.try_send(system::Cmd::Open(path)); }
+    let prefs = settings::load();
+    let app = Application::new();
+    #[cfg(target_os = "macos")]
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            if let Some(path) = reqwest::Url::parse(&url).ok().and_then(|u| u.to_file_path().ok()) {
+                let _ = tx.try_send(system::Cmd::Open(path));
+            }
+        }
+    });
+    app.run(move |cx: &mut App| {
         // the tray and the global shortcuts live on the main thread, in the app's event loop
-        system::start([prefs.keys[0], prefs.keys[1]], tx);
+        system::start([prefs.keys[0], prefs.keys[1]]);
         settings::set_system_dark(matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark));
         #[cfg(not(target_os = "macos"))]
         let fonts = vec![std::borrow::Cow::Borrowed(FONT)];
@@ -103,9 +123,22 @@ fn main() {
                                 let (key, kc) = if ch == ' ' { ("space".to_string(), " ".to_string()) } else { (ch.to_string(), ch.to_string()) };
                                 window.dispatch_keystroke(Keystroke { modifiers: Modifiers::none(), key, key_char: Some(kc) }, cx);
                             }
+                        } else if let Some(key) = step.strip_prefix("release:") {
+                            if let Ok(keystroke) = Keystroke::parse(key) {
+                                window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+                            }
                         } else if let Some((kind, xy)) = step.split_once('@') {
                             // mouse: "move@x,y", "click@x,y", "rclick@x,y" (window coordinates)
                             let v: Vec<f32> = xy.split(',').filter_map(|n| n.parse().ok()).collect();
+                            if matches!(kind, "wheel" | "trackpad") && v.len() == 3 {
+                                let position = point(px(v[0]), px(v[1]));
+                                let delta = if kind == "wheel" { ScrollDelta::Lines(point(0., v[2])) }
+                                    else { ScrollDelta::Pixels(point(px(0.), px(v[2]))) };
+                                window.dispatch_event(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                                    position, delta, modifiers: Modifiers::none(), touch_phase: TouchPhase::Moved,
+                                }), cx);
+                                return;
+                            }
                             if kind == "drag" && v.len() == 4 {
                                 let (p0, p1, m) = (point(px(v[0]), px(v[1])), point(px(v[2]), px(v[3])), Modifiers::none());
                                 window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: p0, pressed_button: None, modifiers: m }), cx);
